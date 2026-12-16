@@ -10,12 +10,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,7 +68,10 @@ func (b Body) Bytes() []byte {
 	case b.Text != nil:
 		return []byte(*b.Text)
 	case b.Base64 != "":
-		raw, _ := base64.StdEncoding.DecodeString(b.Base64)
+		raw, err := base64.StdEncoding.DecodeString(b.Base64)
+		if err != nil {
+			return nil
+		}
 		return raw
 	}
 	return nil
@@ -107,7 +113,6 @@ type Store struct {
 	Dir string
 
 	mu       sync.Mutex
-	loaded   bool
 	byKey    map[string]*Cassette
 	next     map[string]int  // which response to replay next, per key
 	recorded map[string]bool // keys rewritten during this run
@@ -125,7 +130,6 @@ func (s *Store) load() error {
 	s.next = map[string]int{}
 	s.recorded = map[string]bool{}
 	s.used = map[string]bool{}
-	s.loaded = true
 	entries, err := os.ReadDir(s.Dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -177,12 +181,14 @@ func (s *Store) Next(key string, repeat bool) (Response, bool) {
 	return c.Responses[i], true
 }
 
-// Has reports whether key has a recording.
-func (s *Store) Has(key string) bool {
+// Len returns how many answers are recorded for key, 0 when there is no recording.
+func (s *Store) Len(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.byKey[key]
-	return ok
+	if c, ok := s.byKey[key]; ok {
+		return len(c.Responses)
+	}
+	return 0
 }
 
 // Record saves an answer. The first answer recorded for a key in a run replaces whatever the
@@ -220,18 +226,37 @@ func (s *Store) write(c *Cassette) error {
 	if c.file == "" {
 		c.file = filepath.Join(s.Dir, FileName(c.Request, c.Key))
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
+	data, err := Marshal(c)
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return err
 	}
+	// Written to a temporary file first so a crash never leaves half a cassette behind.
 	tmp := c.file + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.file)
+	if err := os.Rename(tmp, c.file); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// Marshal renders a cassette the way it is stored: indented, ending in a newline, and with
+// characters such as <, > and & left as they are rather than escaped, so model output that
+// contains markup stays readable in the file.
+func Marshal(c *Cassette) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(c); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // Used lists the keys replayed or recorded so far, sorted.
@@ -256,14 +281,24 @@ func (s *Store) All() []*Cassette {
 // File is where the cassette is stored.
 func (c *Cassette) File() string { return c.file }
 
-// SamePath returns the recordings for the same method and path, for explaining a miss.
-func (s *Store) SamePath(method, path string) []*Cassette {
-	var out []*Cassette
-	for _, c := range s.All() {
+// Candidate is a recorded request that a missed request can be compared with.
+type Candidate struct {
+	File    string
+	Request Request
+}
+
+// SamePath returns the recorded requests with the same method and path, sorted by file name,
+// for explaining a miss.
+func (s *Store) SamePath(method, path string) []Candidate {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Candidate
+	for _, c := range s.byKey {
 		if c.Request.Method == method && c.Request.Path == path {
-			out = append(out, c)
+			out = append(out, Candidate{File: c.file, Request: c.Request})
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].File < out[j].File })
 	return out
 }
 
@@ -322,47 +357,73 @@ func decode(body []byte) (any, bool) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, false
 	}
+	// A second value or trailing garbage makes it something other than one JSON document.
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
 	return v, true
 }
 
-// drop removes a dotted field path such as "metadata.user_id"; "*" matches every key or item.
+// drop removes a dotted field path such as "metadata.user_id". A "*" segment matches every key
+// of an object or every item of an array, and a number matches one array item, as in
+// "messages.0.content".
 func drop(v any, path []string) any {
 	if len(path) == 0 {
 		return v
 	}
+	seg, rest := path[0], path[1:]
 	switch t := v.(type) {
 	case map[string]any:
-		if len(path) == 1 {
-			if path[0] == "*" {
+		if len(rest) == 0 {
+			if seg == "*" {
 				return map[string]any{}
 			}
-			delete(t, path[0])
+			delete(t, seg)
 			return t
 		}
 		for k, child := range t {
-			if path[0] == "*" || path[0] == k {
-				t[k] = drop(child, path[1:])
+			if seg == "*" || seg == k {
+				t[k] = drop(child, rest)
 			}
 		}
 		return t
 	case []any:
-		if path[0] == "*" {
-			for i := range t {
-				t[i] = drop(t[i], path[1:])
+		if seg == "*" {
+			if len(rest) == 0 {
+				return []any{}
 			}
+			for i := range t {
+				t[i] = drop(t[i], rest)
+			}
+			return t
 		}
+		i, err := strconv.Atoi(seg)
+		if err != nil || i < 0 || i >= len(t) {
+			return t
+		}
+		if len(rest) == 0 {
+			return append(t[:i:i], t[i+1:]...)
+		}
+		t[i] = drop(t[i], rest)
 		return t
 	}
 	return v
 }
 
+// canonicalQuery puts the parameters of a query string in order, so "b=2&a=1" and "a=1&b=2"
+// match. Repeated parameters keep their relative order, since that can matter to a server.
 func canonicalQuery(q string) string {
 	if q == "" {
 		return ""
 	}
-	parts := strings.Split(q, "&")
-	sort.Strings(parts)
-	return strings.Join(parts, "&")
+	values, err := url.ParseQuery(q)
+	if err != nil {
+		// Not a well-formed query; fall back to sorting the raw parts.
+		parts := strings.Split(q, "&")
+		sort.Strings(parts)
+		return strings.Join(parts, "&")
+	}
+	return values.Encode()
 }
 
 func isJSON(contentType string) bool {

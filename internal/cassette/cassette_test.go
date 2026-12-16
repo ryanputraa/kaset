@@ -112,7 +112,9 @@ func TestStoreSequencesAndReload(t *testing.T) {
 
 	// Recording in a new run (record mode replays nothing first) replaces the old sequence.
 	fresh, _ := Open(dir)
-	fresh.Record("k1", req, Response{Status: 201})
+	if err := fresh.Record("k1", req, Response{Status: 201}); err != nil {
+		t.Fatal(err)
+	}
 	third, _ := Open(dir)
 	if c := third.All()[0]; len(c.Responses) != 1 || c.Responses[0].Status != 201 {
 		t.Fatalf("after re-record: %+v", c.Responses)
@@ -123,13 +125,13 @@ func TestAutoFillsTheEndOfASequence(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	req := Request{Method: "POST", Path: "/x"}
-	s.Record("k", req, Response{Status: 200})
+	mustRecord(t, s, "k", req, Response{Status: 200})
 
 	run2, _ := Open(dir)
 	if _, ok := run2.Next("k", false); !ok {
 		t.Fatal("first call should replay")
 	}
-	run2.Record("k", req, Response{Status: 202}) // second call was new, so auto recorded it
+	mustRecord(t, run2, "k", req, Response{Status: 202}) // second call was new, so auto recorded it
 	run3, _ := Open(dir)
 	if c := run3.All()[0]; len(c.Responses) != 2 || c.Responses[1].Status != 202 {
 		t.Fatalf("responses: %+v", c.Responses)
@@ -138,7 +140,7 @@ func TestAutoFillsTheEndOfASequence(t *testing.T) {
 
 func TestOpenRejectsForeignFiles(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"x"}`), 0o644)
+	writeFile(t, filepath.Join(dir, "package.json"), `{"name":"x"}`)
 	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "not a kaset cassette") {
 		t.Fatalf("err = %v", err)
 	}
@@ -173,6 +175,202 @@ func TestFileName(t *testing.T) {
 	for path, want := range cases {
 		if got := FileName(Request{Path: path}, "k"); got != want {
 			t.Errorf("%s: %s", path, got)
+		}
+	}
+}
+
+func mustRecord(t *testing.T, s *Store, key string, req Request, resp Response) {
+	t.Helper()
+	if err := s.Record(key, req, resp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const ct = "application/json"
+
+// Regression: the decoder read only the first JSON value, so bodies that differed after it
+// got the same key.
+func TestKeySeesTrailingData(t *testing.T) {
+	a := Key("POST", "/x", "", ct, []byte(`{"a":1} {"b":1}`), nil)
+	b := Key("POST", "/x", "", ct, []byte(`{"a":1} {"b":2}`), nil)
+	if a == b {
+		t.Fatal("bodies that differ after the first JSON value got the same key")
+	}
+	if got := string(CanonicalBody(ct, []byte(`{"a":1}x`), nil)); got != `{"a":1}x` {
+		t.Fatalf("trailing garbage should leave the body as is: %s", got)
+	}
+	if d := Differences([]byte(`{"a":1}x`), []byte(`{"a":1}y`), 5); !reflect.DeepEqual(d, []string{"(body)"}) {
+		t.Fatalf("differences: %v", d)
+	}
+}
+
+func TestKeyWithoutContentType(t *testing.T) {
+	// A JSON body sent without a Content-Type is still compared as data.
+	if Key("POST", "/x", "", "", []byte(`{"a":1,"b":2}`), nil) != Key("POST", "/x", "", "", []byte(`{ "b":2, "a":1 }`), nil) {
+		t.Fatal("JSON without a content type was compared as bytes")
+	}
+	if Key("POST", "/x", "", "", nil, nil) != Key("POST", "/x", "", "", []byte{}, nil) {
+		t.Fatal("nil and empty bodies differ")
+	}
+	if Key("POST", "/x", "", "", nil, nil) == Key("POST", "/y", "", "", nil, nil) {
+		t.Fatal("path is not part of the key")
+	}
+}
+
+// Regression: sorting the raw query parts reordered repeated parameters, which a server may
+// read in order.
+func TestCanonicalQuery(t *testing.T) {
+	cases := []struct {
+		a, b string
+		same bool
+	}{
+		{"b=2&a=1", "a=1&b=2", true},
+		{"a=1&a=2", "a=2&a=1", false},
+		{"q=a+b", "q=a%20b", true},
+		{"x=%zz&a=1", "a=1&x=%zz", true}, // malformed: falls back to sorting the raw parts
+		{"", "", true},
+		{"a=1", "", false},
+	}
+	for _, c := range cases {
+		if got := canonicalQuery(c.a) == canonicalQuery(c.b); got != c.same {
+			t.Errorf("%q vs %q: same=%v, want %v", c.a, c.b, got, c.same)
+		}
+	}
+}
+
+// Regression: "messages.*" did nothing on an array, and array items could not be named by
+// index.
+func TestIgnoreArrays(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"system","content":"today is Monday"},{"role":"user","content":"hi"}],"stop":["a","b"],"n":1}`)
+	cases := map[string]string{
+		"messages.0.content": `{"messages":[{"role":"system"},{"content":"hi","role":"user"}],"n":1,"stop":["a","b"]}`,
+		"stop.*":             `{"messages":[{"content":"today is Monday","role":"system"},{"content":"hi","role":"user"}],"n":1,"stop":[]}`,
+		"stop.1":             `{"messages":[{"content":"today is Monday","role":"system"},{"content":"hi","role":"user"}],"n":1,"stop":["a"]}`,
+		"stop.7":             `{"messages":[{"content":"today is Monday","role":"system"},{"content":"hi","role":"user"}],"n":1,"stop":["a","b"]}`,
+		"messages.x.role":    `{"messages":[{"content":"today is Monday","role":"system"},{"content":"hi","role":"user"}],"n":1,"stop":["a","b"]}`,
+		"n.deeper":           `{"messages":[{"content":"today is Monday","role":"system"},{"content":"hi","role":"user"}],"n":1,"stop":["a","b"]}`,
+		"*":                  `{}`,
+	}
+	for field, want := range cases {
+		if got := string(CanonicalBody(ct, body, []string{field})); got != want {
+			t.Errorf("ignore %q:\n got %s\nwant %s", field, got, want)
+		}
+	}
+}
+
+func TestBodyBytesOfHandEditedFiles(t *testing.T) {
+	// A cassette edited by hand may hold JSON that no longer compacts; it is sent as written.
+	b := Body{JSON: []byte(`{"a":`)}
+	if string(b.Bytes()) != `{"a":` {
+		t.Fatalf("got %q", b.Bytes())
+	}
+	if (Body{Base64: "!!"}).Bytes() != nil {
+		t.Fatal("bad base64 should give no bytes")
+	}
+	empty := ""
+	if got := (Body{Text: &empty}).Bytes(); got == nil || len(got) != 0 {
+		t.Fatalf("empty text: %v", got)
+	}
+}
+
+// Regression: json.MarshalIndent escaped <, > and & in recorded bodies, so model output with
+// markup was hard to read in the file.
+func TestFilesKeepMarkupReadable(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	reply := `{"content":"<think>a & b</think>"}`
+	mustRecord(t, s, "k", Request{Method: "POST", Path: "/x"}, Response{Status: 200, Body: NewBody([]byte(reply), ct)})
+	data, err := os.ReadFile(filepath.Join(dir, "x_k.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"<think>a & b</think>"`) || !strings.HasSuffix(string(data), "}\n") {
+		t.Fatalf("file:\n%s", data)
+	}
+	again, _ := Open(dir)
+	if r, _ := again.Next("k", true); string(r.Body.Bytes()) != reply {
+		t.Fatalf("replayed %s", r.Body.Bytes())
+	}
+}
+
+func TestLenAndSamePath(t *testing.T) {
+	s, _ := Open(t.TempDir())
+	mustRecord(t, s, "b", Request{Method: "POST", Path: "/chat", Query: "v=2"}, Response{Status: 200})
+	mustRecord(t, s, "b", Request{Method: "POST", Path: "/chat", Query: "v=2"}, Response{Status: 200})
+	mustRecord(t, s, "a", Request{Method: "POST", Path: "/chat"}, Response{Status: 200})
+	mustRecord(t, s, "c", Request{Method: "GET", Path: "/chat"}, Response{Status: 200})
+	if s.Len("b") != 2 || s.Len("a") != 1 || s.Len("zzz") != 0 {
+		t.Fatalf("len: %d %d %d", s.Len("b"), s.Len("a"), s.Len("zzz"))
+	}
+	got := s.SamePath("POST", "/chat")
+	if len(got) != 2 || filepath.Base(got[0].File) != "chat_a.json" || got[1].Request.Query != "v=2" {
+		t.Fatalf("same path: %+v", got)
+	}
+}
+
+func TestOpenErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "nested.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "notes.txt"), "not a cassette")
+	writeFile(t, filepath.Join(dir, ".kaset-used"), "k\n")
+	if s, err := Open(dir); err != nil || len(s.All()) != 0 {
+		t.Fatalf("other files should be skipped: %v", err)
+	}
+
+	writeFile(t, filepath.Join(dir, "broken.json"), `{"version":1,`)
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "broken.json") {
+		t.Fatalf("broken file: %v", err)
+	}
+
+	file := filepath.Join(dir, "notes.txt")
+	if _, err := Open(file); err == nil {
+		t.Fatal("a file as the directory should fail")
+	}
+}
+
+func TestRecordReportsWriteErrors(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rec")
+	s, err := Open(dir) // missing, so empty
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "") // now a file stands where the directory would go
+	if err := s.Record("k", Request{Method: "GET", Path: "/"}, Response{Status: 200}); err == nil {
+		t.Fatal("writing under a file should fail")
+	}
+}
+
+func TestFileNameIsBounded(t *testing.T) {
+	long := "/" + strings.Repeat("segment/", 20)
+	name := FileName(Request{Path: long}, "k")
+	if len(name) > 48+len("_k.json") || !strings.HasSuffix(name, "_k.json") {
+		t.Fatalf("name: %s", name)
+	}
+}
+
+func TestDifferencesInShape(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want []string
+	}{
+		{`{"a":{"b":1}}`, `{"a":[1]}`, []string{"a"}},
+		{`{"a":[1]}`, `{"a":"x"}`, []string{"a"}},
+		{`{"a":1}`, `[1]`, []string{"(body)"}},
+		{`[1,2]`, `[1,3]`, []string{"[1]"}},
+		{`{"a":1,"b":2,"c":3}`, `{"a":0,"b":0,"c":0}`, []string{"a", "b"}}, // capped at the limit
+	}
+	for _, c := range cases {
+		if got := Differences([]byte(c.a), []byte(c.b), 2); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s vs %s: got %v, want %v", c.a, c.b, got, c.want)
 		}
 	}
 }
