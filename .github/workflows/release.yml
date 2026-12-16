@@ -1,0 +1,27 @@
+name: release
+
+# Pushing a tag such as v0.1.0 builds kaset for Linux, macOS and Windows on amd64 and arm64 and
+# attaches the archives to a GitHub release. It uses only the workflow's own GITHUB_TOKEN.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+      - run: scripts/build-release.sh "$GITHUB_REF_NAME"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/checksums.txt \
+            --title "kaset $GITHUB_REF_NAME" --notes-file <(scripts/release-notes.sh "$GITHUB_REF_NAME")
