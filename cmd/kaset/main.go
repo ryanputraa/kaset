@@ -37,14 +37,16 @@ func init() {
 	}
 }
 
-const usage = `kaset records the calls your code makes to a model API and replays them.
+const usage = `kaset records the calls your code makes to a model API and replays them, so tests
+run offline, for free, and get the same answer every time.
 
 Usage:
   kaset run [flags] -- command [args...]   run a command with the proxy in front of it
   kaset serve [flags]                      run the proxy until Ctrl-C
   kaset ls [-dir DIR]                      list recordings
-  kaset show [-dir DIR] NAME               print one recording
+  kaset show [-dir DIR] NAME               print one recording, by key or file name prefix
   kaset prune [-dir DIR] [-dry-run]        delete recordings the last run did not use
+  kaset version                            print the version
 
 Modes (-mode, or $KASET_MODE):
   auto         replay what is recorded, record what is not (default, except under CI)
@@ -52,7 +54,7 @@ Modes (-mode, or $KASET_MODE):
   record       forward every call and record it again
   passthrough  forward and record nothing
 
-Run "kaset run -h" for the proxy flags.
+Run "kaset run -h" or "kaset serve -h" for the proxy flags.
 `
 
 // usedFile lists the recordings the last run used, for prune.
@@ -110,13 +112,19 @@ type proxyFlags struct {
 
 func (f *proxyFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.dir, "dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept ($KASET_DIR)")
-	fs.StringVar(&f.mode, "mode", envOr("KASET_MODE", defaultMode()), "auto, replay, record or passthrough ($KASET_MODE)")
-	fs.StringVar(&f.upstream, "upstream", envOr("KASET_UPSTREAM", "https://api.openai.com/v1"), "the real API base URL ($KASET_UPSTREAM)")
-	fs.Var(&f.ignore, "ignore", `JSON body field left out of matching, e.g. "user" or "metadata.trace_id" (repeatable)`)
-	fs.BoolVar(&f.recordErrors, "record-errors", false, "also record 5xx and 429 answers")
+	fs.StringVar(&f.mode, "mode", envOr("KASET_MODE", defaultMode()), "auto, replay, record or passthrough ($KASET_MODE; replay when $CI is set)")
+	fs.StringVar(&f.upstream, "upstream", envOr("KASET_UPSTREAM", "https://api.openai.com/v1"), "the real API's base URL ($KASET_UPSTREAM)")
+	for _, field := range strings.Split(os.Getenv("KASET_IGNORE"), ",") {
+		if field = strings.TrimSpace(field); field != "" {
+			f.ignore = append(f.ignore, field)
+		}
+	}
+	fs.Var(&f.ignore, "ignore", "JSON body `field` left out of matching, e.g. user, metadata.trace_id, messages.*.id\n"+
+		"or messages.0.content (repeatable; adds to the comma-separated $KASET_IGNORE)")
+	fs.BoolVar(&f.recordErrors, "record-errors", false, "also record 401, 403, 408, 429 and 5xx answers")
 	fs.BoolVar(&f.noRepeat, "no-repeat", false, "in replay mode, fail a call made more times than it was recorded")
 	fs.DurationVar(&f.eventDelay, "event-delay", 0, "pause between replayed stream events, e.g. 30ms")
-	fs.BoolVar(&f.quiet, "quiet", false, "log only misses and errors")
+	fs.BoolVar(&f.quiet, "quiet", false, "log only misses, failures and answers that were not recorded")
 }
 
 func (f *proxyFlags) build(stderr io.Writer) (*proxy.Proxy, error) {
@@ -125,23 +133,24 @@ func (f *proxyFlags) build(stderr io.Writer) (*proxy.Proxy, error) {
 		return nil, err
 	}
 	up, err := url.Parse(f.upstream)
-	if err != nil || up.Scheme == "" || up.Host == "" {
+	if err != nil || (up.Scheme != "http" && up.Scheme != "https") || up.Host == "" {
 		return nil, fmt.Errorf("upstream %q is not a URL like https://api.example.com/v1", f.upstream)
 	}
 	store, err := cassette.Open(f.dir, f.ignore...)
 	if err != nil {
 		return nil, err
 	}
-	p := &proxy.Proxy{
+	// No overall timeout, since a long stream is normal; the client's own cancellation still
+	// reaches the upstream request through its context.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 10 * time.Minute
+	return &proxy.Proxy{
 		Store: store, Upstream: up, Mode: mode,
 		RecordErrors: f.recordErrors, NoRepeat: f.noRepeat, EventDelay: f.eventDelay,
-		Client: &http.Client{Timeout: 10 * time.Minute},
+		Client: &http.Client{Transport: transport},
 		Log:    stderr,
-	}
-	if f.quiet {
-		p.Log = &missesOnly{w: stderr}
-	}
-	return p, nil
+		Quiet:  f.quiet,
+	}, nil
 }
 
 func defaultMode() string {
@@ -166,9 +175,16 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	var pf proxyFlags
 	pf.register(fs)
 	var envs stringList
-	fs.Var(&envs, "env", `NAME=VALUE for the command, where {url} is the proxy address (repeatable; default OPENAI_BASE_URL={url})`)
+	fs.Var(&envs, "env", "`NAME=VALUE` to set for the command, where {url} is the proxy's address\n(repeatable; default OPENAI_BASE_URL={url})")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, "Usage: kaset run [flags] -- command [args...]\n\nFlags:\n")
+		fmt.Fprint(stderr, `Usage: kaset run [flags] -- command [args...]
+
+Starts the proxy on a free local port, runs the command with OPENAI_BASE_URL (and KASET_URL)
+pointing at it, and exits with the command's exit code. The run fails if any call had no
+recording, even when the command passed.
+
+Flags:
+`)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -221,7 +237,6 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// finish. SIGTERM, which comes from a process manager rather than a terminal, is passed on.
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signals)
 	go func() {
 		for s := range signals {
 			if s == syscall.SIGTERM {
@@ -230,6 +245,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 	waitErr := cmd.Wait()
+	signal.Stop(signals)
+	close(signals)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -242,19 +259,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 	writeUsed(pf.dir, p.Store.Used(), p.Mode, stderr)
 
-	code := 0
-	if waitErr != nil {
-		var exit *exec.ExitError
-		if errors.As(waitErr, &exit) {
-			code = exit.ExitCode()
-			if code < 0 {
-				code = 1
-			}
-		} else {
-			fmt.Fprintln(stderr, "kaset:", waitErr)
-			code = 1
-		}
-	}
+	code := exitCode(waitErr, stderr)
 	if code == 0 && stats.Missed > 0 {
 		fmt.Fprintln(stderr, "kaset: the command passed, but some calls had no recording; failing so CI notices")
 		code = 1
@@ -268,6 +273,16 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	var pf proxyFlags
 	pf.register(fs)
 	listen := fs.String("listen", "127.0.0.1:8787", "address to listen on")
+	fs.Usage = func() {
+		fmt.Fprint(stderr, `Usage: kaset serve [flags]
+
+Runs the proxy until Ctrl-C, for a notebook, a dev server or anything not started by kaset run.
+Point your client's base URL at the address it prints.
+
+Flags:
+`)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
 	}
@@ -281,11 +296,11 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kaset:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "kaset %s mode on http://%s, forwarding to %s\nPoint your client's base URL there; Ctrl-C to stop.\n",
-		p.Mode, ln.Addr(), pf.upstream)
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	fmt.Fprintf(stdout, "kaset %s mode on http://%s, %s\nPoint your client's base URL there; Ctrl-C to stop.\n",
+		p.Mode, ln.Addr(), destination(pf.upstream, p.Mode))
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -302,6 +317,36 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// exitCode turns the command's result into kaset's exit code: the command's own code, or 128
+// plus the signal number when a signal ended it, as a shell reports it.
+func exitCode(waitErr error, stderr io.Writer) int {
+	if waitErr == nil {
+		return 0
+	}
+	var exit *exec.ExitError
+	if !errors.As(waitErr, &exit) {
+		fmt.Fprintln(stderr, "kaset:", waitErr)
+		return 1
+	}
+	if code := exit.ExitCode(); code >= 0 {
+		return code
+	}
+	if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return 1
+}
+
+// destination says where calls go: nowhere in replay mode.
+func destination(upstream string, mode proxy.Mode) string {
+	if mode == proxy.Replay {
+		return "answering from recordings only"
+	}
+	return "forwarding to " + upstream
+}
+
+// writeUsed records which recordings this run used, for prune. A run that used none leaves the
+// previous list alone, so an empty run cannot make prune delete everything.
 func writeUsed(dir string, used []string, mode proxy.Mode, stderr io.Writer) {
 	if mode == proxy.Passthrough || len(used) == 0 {
 		return
@@ -319,7 +364,8 @@ func writeUsed(dir string, used []string, mode proxy.Mode, stderr io.Writer) {
 func cmdLs(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("kaset ls", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept")
+	dir := dirFlag(fs)
+	fs.Usage = subUsage(fs, "kaset ls [-dir DIR]", "Lists every recording: file, method, path, the status of each answer, and when it was recorded.")
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
 	}
@@ -350,7 +396,8 @@ func cmdLs(args []string, stdout, stderr io.Writer) int {
 func cmdShow(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("kaset show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept")
+	dir := dirFlag(fs)
+	fs.Usage = subUsage(fs, "kaset show [-dir DIR] NAME", "Prints one recording, the request and every answer, chosen by its key or file name,\nor any prefix of either that matches only one recording.")
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
 	}
@@ -367,16 +414,24 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 	var matches []*cassette.Cassette
 	for _, c := range store.All() {
 		name := filepath.Base(c.File())
-		if name == want || strings.HasPrefix(c.Key, want) || strings.HasPrefix(name, want) {
+		if name == want || c.Key == want {
+			matches = []*cassette.Cassette{c}
+			break
+		}
+		if strings.HasPrefix(c.Key, want) || strings.HasPrefix(name, want) {
 			matches = append(matches, c)
 		}
 	}
 	if len(matches) != 1 {
-		fmt.Fprintf(stderr, "kaset show: %d recordings match %q\n", len(matches), want)
+		fmt.Fprintf(stderr, "kaset show: %d recordings match %q in %s; give more of the key or file name\n", len(matches), want, *dir)
 		return 1
 	}
 	c := matches[0]
-	fmt.Fprintf(stdout, "%s %s  (key %s, recorded %s)\n\n", c.Request.Method, c.Request.Path, c.Key, c.Recorded.Format(time.RFC3339))
+	target := c.Request.Path
+	if c.Request.Query != "" {
+		target += "?" + c.Request.Query
+	}
+	fmt.Fprintf(stdout, "%s %s  (key %s, recorded %s)\n\n", c.Request.Method, target, c.Key, c.Recorded.Format(time.RFC3339))
 	fmt.Fprintf(stdout, "request:\n%s\n", indent(pretty(c.Request.Body.Bytes())))
 	for i, r := range c.Responses {
 		fmt.Fprintf(stdout, "\nresponse %d of %d: %d, %dms\n", i+1, len(c.Responses), r.Status, r.DurationMS)
@@ -392,7 +447,8 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 func cmdPrune(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("kaset prune", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dir := fs.String("dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept")
+	dir := dirFlag(fs)
+	fs.Usage = subUsage(fs, "kaset prune [-dir DIR] [-dry-run]", "Deletes the recordings that the last kaset run or kaset serve did not use. Run your\nwhole test suite through kaset first: recordings used only by tests you skipped are deleted.")
 	dry := fs.Bool("dry-run", false, "list what would be deleted")
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
@@ -437,6 +493,17 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 
 // ---------------------------------------------------------------------------------------------
 
+func dirFlag(fs *flag.FlagSet) *string {
+	return fs.String("dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept ($KASET_DIR)")
+}
+
+func subUsage(fs *flag.FlagSet, synopsis, about string) func() {
+	return func() {
+		fmt.Fprintf(fs.Output(), "Usage: %s\n\n%s\n\nFlags:\n", synopsis, about)
+		fs.PrintDefaults()
+	}
+}
+
 func flagExit(err error) int {
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -477,15 +544,4 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.w.Write(p)
-}
-
-// missesOnly passes on log lines about misses and failures and drops the routine ones.
-type missesOnly struct{ w io.Writer }
-
-func (m *missesOnly) Write(p []byte) (int, error) {
-	s := string(p)
-	if strings.HasPrefix(s, "kaset: replay") || strings.HasPrefix(s, "kaset: record") || strings.HasPrefix(s, "kaset: forward") {
-		return len(p), nil
-	}
-	return m.w.Write(p)
 }

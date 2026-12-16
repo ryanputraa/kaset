@@ -21,7 +21,7 @@ func TestHelperChild(t *testing.T) {
 	}
 	base := os.Getenv("OPENAI_BASE_URL")
 	for _, q := range strings.Split(os.Getenv("KASET_TEST_QUESTIONS"), ",") {
-		req, _ := http.NewRequest("POST", base+"/chat/completions",
+		req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
 			strings.NewReader(fmt.Sprintf(`{"model":"m","messages":[{"role":"user","content":%q}]}`, q)))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"))
@@ -167,5 +167,132 @@ func TestChildExitCodeIsKept(t *testing.T) {
 	}
 	if code := Main([]string{"run", "-dir", t.TempDir(), "--", "/no/such/program"}, &out, &errOut); code != 127 {
 		t.Fatalf("missing program: %d", code)
+	}
+}
+
+func TestHelpText(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"run", "-h"}, {"serve", "-h"}, {"ls", "-h"}, {"show", "-h"}, {"prune", "-h"}} {
+		var out, errOut bytes.Buffer
+		if code := Main(args, &out, &errOut); code != 0 {
+			t.Errorf("%v: exit %d", args, code)
+		}
+		if text := out.String() + errOut.String(); !strings.Contains(text, "Usage:") {
+			t.Errorf("%v: no usage:\n%s", args, text)
+		}
+	}
+	var out, errOut bytes.Buffer
+	Main([]string{"run", "-h"}, &out, &errOut)
+	for _, want := range []string{"-ignore", "$KASET_IGNORE", "-record-errors", "OPENAI_BASE_URL={url}"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("run -h lacks %q", want)
+		}
+	}
+}
+
+func TestIgnoreFromEnvironment(t *testing.T) {
+	up, calls := upstream(t)
+	dir := filepath.Join(t.TempDir(), "rec")
+	if code, out, errOut := runKaset(t, "first question", "-dir", dir, "-upstream", up.URL); code != 0 {
+		t.Fatalf("record: %d\n%s\n%s", code, out, errOut)
+	}
+	t.Setenv("KASET_IGNORE", " messages.0.content , ")
+	code, out, errOut := runKaset(t, "another question", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
+	if code != 0 || calls.Load() != 1 {
+		t.Fatalf("replay with KASET_IGNORE: %d\n%s\n%s", code, out, errOut)
+	}
+}
+
+func TestShow(t *testing.T) {
+	up, _ := upstream(t)
+	dir := filepath.Join(t.TempDir(), "rec")
+	runKaset(t, "one", "-dir", dir, "-upstream", up.URL)
+	var out, errOut bytes.Buffer
+	Main([]string{"ls", "-dir", dir}, &out, &errOut)
+	name := strings.Fields(out.String())[0]
+	key := strings.TrimSuffix(strings.TrimPrefix(name, "chat-completions_"), ".json")
+
+	for _, arg := range []string{name, key, key[:4]} {
+		out.Reset()
+		if code := Main([]string{"show", "-dir", dir, arg}, &out, &errOut); code != 0 ||
+			!strings.Contains(out.String(), "response 1 of 1: 200") || !strings.Contains(out.String(), `"content": "one"`) {
+			t.Fatalf("show %s: %d\n%s", arg, code, out.String())
+		}
+	}
+	errOut.Reset()
+	if code := Main([]string{"show", "-dir", dir, "nothing-like-it"}, &out, &errOut); code != 1 ||
+		!strings.Contains(errOut.String(), "0 recordings match") {
+		t.Fatalf("no match: %d %s", code, errOut.String())
+	}
+}
+
+func TestShowQueryStreamsAndText(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("models_aaaa.json", `{"version":1,"key":"aaaa","request":{"method":"GET","path":"/models","query":"limit=2","body":{}},
+		"responses":[{"status":200,"body":{"text":"plain words"}}]}`)
+	write("chat_bbbb.json", `{"version":1,"key":"bbbb","request":{"method":"POST","path":"/chat","body":{"json":{"stream":true}}},
+		"responses":[{"status":200,"events":["data: 1","data: [DONE]"]}]}`)
+	var out, errOut bytes.Buffer
+	Main([]string{"show", "-dir", dir, "aaaa"}, &out, &errOut)
+	if !strings.Contains(out.String(), "GET /models?limit=2") || !strings.Contains(out.String(), "(empty)") || !strings.Contains(out.String(), "plain words") {
+		t.Fatalf("show text:\n%s", out.String())
+	}
+	out.Reset()
+	Main([]string{"show", "-dir", dir, "bbbb"}, &out, &errOut)
+	if !strings.Contains(out.String(), "  data: 1\n  data: [DONE]") {
+		t.Fatalf("show stream:\n%s", out.String())
+	}
+	out.Reset()
+	Main([]string{"ls", "-dir", dir}, &out, &errOut)
+	if !strings.Contains(out.String(), "200 stream") {
+		t.Fatalf("ls:\n%s", out.String())
+	}
+}
+
+func TestBrokenRecordingsAreReported(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, usedFile), []byte("k\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"ls", "-dir", dir}, {"show", "-dir", dir, "x"}, {"prune", "-dir", dir}} {
+		var out, errOut bytes.Buffer
+		if code := Main(args, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "bad.json") {
+			t.Errorf("%v: %d %s", args, code, errOut.String())
+		}
+	}
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"run", "-dir", dir, "--", "true"}, &out, &errOut); code != 2 {
+		t.Errorf("run with a broken recording: %d", code)
+	}
+	if code := Main([]string{"ls", "-dir", filepath.Join(dir, "none")}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "No recordings") {
+		t.Errorf("ls of a missing dir: %d %s", code, out.String())
+	}
+}
+
+// Regression: a run that made no calls left prune with nothing to go on but did not say so;
+// now it keeps the previous run's list rather than writing an empty one.
+func TestEmptyRunKeepsTheUsedList(t *testing.T) {
+	up, _ := upstream(t)
+	dir := filepath.Join(t.TempDir(), "rec")
+	runKaset(t, "one", "-dir", dir, "-upstream", up.URL)
+	before, err := os.ReadFile(filepath.Join(dir, usedFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"run", "-dir", dir, "-mode", "replay", "--", "true"}, &out, &errOut); code != 0 {
+		t.Fatalf("empty run: %d %s", code, errOut.String())
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, usedFile))
+	if !bytes.Equal(before, after) {
+		t.Fatalf("used list changed from %q to %q", before, after)
 	}
 }
