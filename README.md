@@ -1,24 +1,16 @@
 # kaset
 
-Record the calls your code makes to a model API once, then replay them in every test run after: offline, free, fast, and the same answer every time.
+[![ci](https://github.com/ryanputraa/kaset/actions/workflows/ci.yml/badge.svg)](https://github.com/ryanputraa/kaset/actions/workflows/ci.yml)
 
-kaset (Indonesian for "cassette") is a small proxy that sits between your code and an OpenAI-compatible API. It works with any language and any client library, because it only changes the base URL. There is nothing to import.
+**Record your code's calls to an OpenAI-compatible API once, then replay them in every test run: offline, free, fast, and the same answer every time.**
 
-```
-$ kaset run -- pytest
-kaset: record  POST /chat/completions  8b77e649907ce927  200
-kaset: record  POST /chat/completions  afbcddd41da6a42a  200
-2 passed in 4.81s
-kaset: auto mode: 0 replayed, 2 recorded, 2 forwarded, 0 missed (recordings in .kaset)
-
-$ kaset run -mode replay -- pytest        # no key, no network
-2 passed in 0.49s
-kaset: replay mode: 2 replayed, 0 recorded, 0 forwarded, 0 missed (recordings in .kaset)
-```
+kaset (Indonesian for "cassette") is a small proxy that sits between your code and the model API. It works with any language and any client library, because all it changes is the base URL. There is nothing to import.
 
 ## Why
 
-Tests that call a real model are slow, cost money on every run, need a secret in CI, and can pass on Monday and fail on Tuesday with the same code. Mocking the client by hand means writing fake responses that drift from what the API really returns. kaset records the real responses, streams included, and plays them back.
+Tests that call a real model are slow, cost money on every run, need an API key in CI, and can pass on Monday and fail on Tuesday with the same code. Mocking the client by hand avoids that, but the fake responses you write drift from what the API really returns, and streaming responses are tedious to fake at all.
+
+kaset records the real responses, streams included, as JSON files you commit next to your tests. After that, your tests run against the recordings, and when a request changes, kaset tells you which field changed instead of quietly calling the API.
 
 ## Install
 
@@ -26,103 +18,184 @@ Tests that call a real model are slow, cost money on every run, need a secret in
 go install github.com/ryanputraa/kaset/cmd/kaset@latest
 ```
 
-Or build from a clone with `go build ./cmd/kaset`. It is one binary with no dependencies; Go 1.24 or newer to build.
+That needs Go 1.24 or newer. Prebuilt binaries for Linux, macOS and Windows (amd64 and arm64) are attached to each [release](https://github.com/ryanputraa/kaset/releases). kaset is one static binary with no dependencies.
 
-## Use it
+## Quick start
+
+This uses the example in [examples/python](examples/python): a pytest suite that calls a chat model through the official `openai` package, and a small stand-in server, so you need no account or key.
 
 ```bash
-kaset run -- pytest                  # or: npm test, go test ./..., python agent.py
+git clone https://github.com/ryanputraa/kaset && cd kaset/examples/python
+pip install openai pytest
+python fake_upstream.py 7399 &          # the stand-in for the real API
 ```
 
-`kaset run` starts the proxy on a free local port, sets `OPENAI_BASE_URL` to it for the command, and runs the command. The official OpenAI libraries for Python and JavaScript read that variable, so most code needs no change. For other clients or variable names, use `-env`:
+Run the tests through kaset. Nothing is recorded yet, so both calls go to the server and are recorded:
+
+```
+$ OPENAI_API_KEY=unused kaset run -upstream http://127.0.0.1:7399/v1 -- pytest -q
+kaset: record  POST /chat/completions  8b77e649907ce927  200
+.kaset: record  POST /chat/completions  afbcddd41da6a42a  200
+.                                                                       [100%]
+2 passed in 1.14s
+kaset: auto mode: 0 replayed, 2 recorded, 2 forwarded, 0 missed (recordings in .kaset)
+```
+
+Stop the server and run them again in replay mode. No network and no key; the second answer is a stream, replayed event by event:
+
+```
+$ kill %1
+$ kaset run -mode replay -- pytest -q
+kaset: replay  POST /chat/completions  8b77e649907ce927
+.kaset: replay  POST /chat/completions  afbcddd41da6a42a
+.                                                                       [100%]
+2 passed in 0.54s
+kaset: replay mode: 2 replayed, 0 recorded, 0 forwarded, 0 missed (recordings in .kaset)
+```
+
+Change the request, here by asking for another model, and kaset says what no longer matches. The client gets a `404` carrying the same message, and the run fails:
+
+```
+$ MODEL=gpt-4o kaset run -mode replay -- pytest -q
+kaset: MISS    POST /chat/completions  6b073af28e52b8da
+        kaset has no recording for POST /chat/completions (key 6b073af28e52b8da). The closest recording (.kaset/chat-completions_8b77e649907ce927.json) differs in: model. If the change is expected, record again with -mode record; if a field changes on every run, leave it out of matching with -ignore.
+...
+2 failed in 0.66s
+kaset: replay mode: 0 replayed, 0 recorded, 0 forwarded, 2 missed (recordings in .kaset)
+```
+
+The recordings are plain files to read, review and commit:
+
+```
+$ kaset ls
+chat-completions_8b77e649907ce927.json       POST   /chat/completions            200              2026-12-16 19:35
+chat-completions_afbcddd41da6a42a.json       POST   /chat/completions            200 stream       2026-12-16 19:35
+$ kaset show 8b77
+POST /chat/completions  (key 8b77e649907ce927, recorded 2026-12-16T19:35:48Z)
+
+request:
+  {
+    "messages": [
+      {
+        "content": "Translate the user's text to English. Reply with the translation only.",
+...
+```
+
+## Use it with your own code
+
+```bash
+OPENAI_API_KEY=sk-... kaset run -- pytest     # or: npm test, go test ./..., python agent.py
+```
+
+`kaset run` starts the proxy on a free local port, sets `OPENAI_BASE_URL` to it for the command, runs the command, and exits with the command's exit code. The official OpenAI libraries for Python and JavaScript read that variable, so most code needs no change. For a client that reads another variable, or another server, use `-env` and `-upstream`:
 
 ```bash
 kaset run -env LLM_BASE_URL={url} -- npm test
-kaset run -upstream http://localhost:11434/v1 -- python agent.py   # a local model server
+kaset run -upstream http://localhost:11434/v1 -- python agent.py   # a local OpenAI-compatible server
 ```
 
-Commit the `.kaset` folder. In CI, set nothing: when `$CI` is set, kaset defaults to replay mode, and a call with no recording fails the run.
+Commit the `.kaset` folder. In CI, set nothing: when `$CI` is set, kaset defaults to replay mode, and any call with no recording fails the run, even if your tests caught the error.
+
+For a notebook, a dev server or anything kaset does not start itself, run the proxy on a fixed address and point the client's base URL at it:
+
+```
+$ kaset serve -listen 127.0.0.1:8787
+kaset auto mode on http://127.0.0.1:8787, forwarding to https://api.openai.com/v1
+Point your client's base URL there; Ctrl-C to stop.
+```
 
 ### Modes
 
 | Mode | What happens | Default |
 | --- | --- | --- |
-| `auto` | Replays what is recorded, forwards and records what is not | locally |
-| `replay` | Never touches the network; a call with no recording gets an error | when `$CI` is set |
-| `record` | Forwards every call and records it again | |
-| `passthrough` | Forwards and records nothing | |
+| `auto` | Replays what is recorded; forwards and records what is not | locally |
+| `replay` | Never touches the network; a call with no recording gets a `404` and fails the run | when `$CI` is set |
+| `record` | Forwards every call and records it again, replacing what was there | |
+| `passthrough` | Forwards every call and records nothing | |
 
 Set the mode with `-mode` or `$KASET_MODE`.
 
-### When a call has no recording
+## How matching works
 
-In replay mode the call gets a `404` with an error your client library will show, and kaset says what changed compared with the closest recording:
+A request is matched by its method, path, query string and body.
 
-```
-kaset: MISS    POST /chat/completions  47f99c3ba8aacb00
-        kaset has no recording for POST /chat/completions (key 47f99c3ba8aacb00). The closest
-        recording (.kaset/chat-completions_41f528bca7052616.json) differs in: messages[0].content.
-```
-
-If the change was on purpose, record again with `-mode record`. If a field changes on every run, such as a request id or a timestamp in `metadata`, leave it out of matching with `-ignore`:
+- JSON bodies are compared as data, so key order and spacing do not matter. Numbers are compared as written, so a large `seed` is never rounded.
+- Query parameters may come in any order; repeated parameters keep theirs.
+- Other bodies are compared byte for byte.
+- Fields named with `-ignore` (or the comma-separated `$KASET_IGNORE`) are left out. A field is a dotted path: `user`, `metadata.trace_id`, `messages.*.id` (`*` is every key or item), or `messages.0.content` (a number is one array item). Recordings are matched with the current list, so adding a field later does not orphan what you already recorded.
 
 ```bash
 kaset run -ignore user -ignore metadata.trace_id -ignore 'messages.*.id' -- pytest
 ```
 
-kaset also fails the run when there was a miss, even if your tests caught the error, so CI does not pass by accident.
-
-## How matching works
-
-A request is matched by its method, path, query string and body. JSON bodies are compared as data, so key order and spacing do not matter. Each distinct request is stored in its own file, named after the path and a short hash, such as `.kaset/chat-completions_8b77e649907ce927.json`:
+Each distinct request is stored in its own file, named after the path and a short hash of the request, such as `.kaset/chat-completions_8b77e649907ce927.json`:
 
 ```json
 {
   "version": 1,
   "key": "8b77e649907ce927",
-  "recorded": "2026-12-12T18:02:11Z",
+  "recorded": "2026-12-16T19:35:48Z",
   "request": {
     "method": "POST",
     "path": "/chat/completions",
     "headers": { "Content-Type": "application/json" },
-    "body": { "json": { "model": "small", "messages": [{ "role": "user", "content": "Selamat pagi" }] } }
+    "body": { "json": { "messages": [ ... ], "model": "gpt-4o-mini", "temperature": 0 } }
   },
   "responses": [
     {
       "status": 200,
       "headers": { "Content-Type": "application/json" },
-      "body": { "json": { "choices": [{ "message": { "role": "assistant", "content": "Good morning" } }] } },
-      "duration_ms": 812
+      "body": { "json": { "id": "chatcmpl-demo", "choices": [ ... ], "usage": { ... } } },
+      "duration_ms": 301
     }
   ]
 }
 ```
 
-The files are meant to be read and reviewed in pull requests. When the same request is made several times in one run, each answer is kept in order and replayed in order; once they run out, the last one repeats (`-no-repeat` turns that into a miss).
+When the same request is made several times in one run, each answer is kept and replayed in order. Once they run out, the last one repeats; `-no-repeat` makes that a miss instead.
 
-Streams (`text/event-stream`) are passed through to your code as they arrive while recording, stored one event per entry, and replayed event by event. `-event-delay 30ms` slows replay down if you want to watch streaming code work.
+Streams (`text/event-stream`) reach your code as they arrive while recording, are stored one event per entry in `"events"`, and are replayed event by event. `-event-delay 30ms` slows replay down if you want to watch streaming code work.
 
-### What is never written to disk
+### What is written to disk
 
-Only the `Content-Type` header is kept, from requests and from responses. API keys, `Authorization` headers, cookies, request ids and rate-limit headers never reach the recordings, so they are safe to commit. Answers that look temporary, `429` and `5xx`, are passed to your code but not recorded unless you add `-record-errors`.
+Only the `Content-Type` header is kept, from requests and from responses. API keys, `Authorization` headers, cookies, organization and request ids, and rate-limit headers never reach the recordings. Bodies are kept as they are: the prompts you send and the answers you get are the point of a recording, so keep secrets out of prompts you record.
 
-## Other commands
+Some answers say more about the moment or your setup than about the request: `401`, `403`, `408`, `429` and `5xx`. They are passed to your code but not recorded, so a run without a key or during an outage does not replay that failure forever. `-record-errors` records them anyway, for testing your error handling.
+
+If the server compresses its answer with gzip, kaset unpacks it before recording, so the file stays readable and replays to any client.
+
+## Reference
+
+| Flag | Environment | Default | What it does |
+| --- | --- | --- | --- |
+| `-mode` | `KASET_MODE` | `auto`, or `replay` when `CI` is set | See [Modes](#modes) |
+| `-dir` | `KASET_DIR` | `.kaset` | Where recordings are kept |
+| `-upstream` | `KASET_UPSTREAM` | `https://api.openai.com/v1` | The real API's base URL. A query on it, such as `?api-version=...`, is kept |
+| `-ignore` | `KASET_IGNORE` | | JSON body fields left out of matching; repeatable, and adds to the comma-separated variable |
+| `-env` | | `OPENAI_BASE_URL={url}` | `NAME=VALUE` set for the command, where `{url}` is the proxy's address; repeatable, and replaces the default (`run` only) |
+| `-listen` | | `127.0.0.1:8787` | Address to listen on (`serve` only) |
+| `-record-errors` | | off | Also record `401`, `403`, `408`, `429` and `5xx` |
+| `-no-repeat` | | off | In replay mode, fail a call made more times than it was recorded |
+| `-event-delay` | | `0` | Pause between replayed stream events |
+| `-quiet` | | off | Log only misses, failures and answers that were not recorded |
+
+`kaset run` also sets `KASET_URL` (the proxy's address) and `KASET_MODE` for the command, and in replay mode it sets `OPENAI_API_KEY=kaset-replay` when no key is set, because client libraries refuse to start without one.
+
+Other commands:
 
 ```bash
-kaset serve -listen 127.0.0.1:8787   # a long-running proxy, for a notebook or a dev server
-kaset ls                             # every recording: file, request, statuses, date
-kaset show 8b77                      # one recording, by key or file name prefix
-kaset prune -dry-run                 # recordings the last run did not use
-kaset prune                          # delete them
+kaset ls                  # every recording: file, method, path, statuses, date
+kaset show 8b77           # one recording, by key or file name prefix
+kaset prune -dry-run      # recordings the last run did not use
+kaset prune               # delete them
+kaset version
 ```
 
-Every command takes `-dir` (or `$KASET_DIR`) for a recordings folder other than `.kaset`, and `kaset run -h` lists the rest of the flags.
+Every command takes `-dir`, and `-h` describes the rest.
 
-## Example
+## CI
 
-[examples/python](examples/python) has a pytest suite and a stand-in model server, so you can watch a record and replay cycle without an account.
-
-## GitHub Actions
+With the `.kaset` folder committed, CI needs no API key. In GitHub Actions:
 
 ```yaml
 - uses: actions/setup-go@v5
@@ -132,15 +205,36 @@ Every command takes `-dir` (or `$KASET_DIR`) for a recordings folder other than 
 - run: kaset run -- pytest     # replay mode, because CI is set
 ```
 
+A call with no recording fails the job with the miss explained in the log. Record it locally (`kaset run -- pytest` in auto mode, or `-mode record` to refresh everything), review the new files, and commit them.
+
+## FAQ and limitations
+
+**Does it work with my client library?** If the library lets you set the base URL, by variable or by argument, yes. kaset is an ordinary HTTP server on `127.0.0.1`; it does not intercept HTTPS traffic aimed at the real host.
+
+**Which APIs?** Anything that speaks HTTP with JSON or server-sent events behind a base URL: OpenAI, and the many servers and gateways that offer an OpenAI-compatible endpoint. WebSocket APIs, such as realtime voice, are not supported.
+
+**A request changes on every run.** Leave the changing field out with `-ignore`. If the change is inside a prompt (today's date in a system message, say), have your code take that value from the test instead.
+
+**File uploads never match in replay.** Multipart bodies carry a random boundary, and kaset compares non-JSON bodies byte for byte. Use a fixed boundary in tests, or keep uploads out of the replayed tests.
+
+**Can tests run in parallel?** Yes. One proxy serves every process the command starts. Identical requests made at the same time are recorded in the order they arrive and replayed in that order.
+
+**`prune` deleted recordings I still need.** `prune` deletes everything the *last* run did not use, so run the whole suite through kaset before pruning, not a single test. `-dry-run` shows the list first.
+
+**Is timing replayed?** No. Replay is as fast as the disk; `duration_ms` is kept for reference, and `-event-delay` adds a pause between stream events.
+
+**How is this different from VCR-style libraries?** Libraries such as vcrpy, pytest-recording, go-vcr or Polly.js record inside one language's HTTP client and need test code to set them up; kaset sits outside the process, so one tool and one file format serve every language and client, at the cost of needing a configurable base URL.
+
 ## Development
 
 ```bash
 go test -race ./...
 go vet ./...
+golangci-lint run
 ```
 
-The tests start local servers in place of a model API, and the command tests run the test binary itself as the program under test, so nothing needs the network.
+The tests start local servers in place of a model API, and the command tests run the test binary itself as the program under test, so nothing needs the network. `scripts/build-release.sh v0.1.0` builds the release archives into `dist/`; the [release workflow](.github/workflows/release.yml) runs it when a `v*` tag is pushed.
 
 ## License
 
-MIT
+[MIT](LICENSE)
