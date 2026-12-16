@@ -109,24 +109,39 @@ type Cassette struct {
 }
 
 // Store reads and writes the cassettes in one directory.
+//
+// Recordings are found by a match key computed from the stored request with the store's ignore
+// list, not by the key in the file, so changing the ignore list never orphans a recording.
 type Store struct {
 	Dir string
 
+	ignore   []string
 	mu       sync.Mutex
-	byKey    map[string]*Cassette
-	next     map[string]int  // which response to replay next, per key
-	recorded map[string]bool // keys rewritten during this run
-	used     map[string]bool
+	byKey    map[string]*Cassette // by match key
+	files    map[string]*Cassette // every cassette, by file path
+	next     map[string]int       // which response to replay next, per match key
+	recorded map[string]bool      // match keys rewritten during this run
+	used     map[string]bool      // match keys replayed or recorded during this run
 }
 
-// Open reads every cassette in dir. A missing dir is an empty store.
-func Open(dir string) (*Store, error) {
-	s := &Store{Dir: dir}
+// Open reads every cassette in dir. A missing dir is an empty store. Requests are matched with
+// the given JSON body fields left out; see Key.
+func Open(dir string, ignore ...string) (*Store, error) {
+	s := &Store{Dir: dir, ignore: ignore}
 	return s, s.load()
+}
+
+// Ignore returns the JSON body fields left out of matching.
+func (s *Store) Ignore() []string { return s.ignore }
+
+// Key is the match key for a request, with the store's ignore list.
+func (s *Store) Key(method, path, query, contentType string, body []byte) string {
+	return Key(method, path, query, contentType, body, s.ignore)
 }
 
 func (s *Store) load() error {
 	s.byKey = map[string]*Cassette{}
+	s.files = map[string]*Cassette{}
 	s.next = map[string]int{}
 	s.recorded = map[string]bool{}
 	s.used = map[string]bool{}
@@ -146,21 +161,27 @@ func (s *Store) load() error {
 		if err != nil {
 			return err
 		}
-		var c Cassette
-		if err := json.Unmarshal(data, &c); err != nil {
+		c := &Cassette{}
+		if err := json.Unmarshal(data, c); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		if c.Version != Version || c.Key == "" {
 			return fmt.Errorf("%s: not a kaset cassette (version %d)", path, c.Version)
 		}
 		c.file = path
-		s.byKey[c.Key] = &c
+		s.files[path] = c
+		// With a longer ignore list, two recordings can now stand for the same request; the
+		// newest one answers, and the other is left for prune.
+		k := s.Key(c.Request.Method, c.Request.Path, c.Request.Query, c.Request.Header["Content-Type"], c.Request.Body.Bytes())
+		if prev, ok := s.byKey[k]; !ok || !c.Recorded.Before(prev.Recorded) {
+			s.byKey[k] = c
+		}
 	}
 	return nil
 }
 
-// Next returns the next recorded answer for key. Once a sequence is used up, the last answer
-// repeats when repeat is true.
+// Next returns the next recorded answer for a match key. Once a sequence is used up, the last
+// answer repeats when repeat is true.
 func (s *Store) Next(key string, repeat bool) (Response, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -181,7 +202,7 @@ func (s *Store) Next(key string, repeat bool) (Response, bool) {
 	return c.Responses[i], true
 }
 
-// Len returns how many answers are recorded for key, 0 when there is no recording.
+// Len returns how many answers are recorded for a match key, 0 when there is no recording.
 func (s *Store) Len(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,30 +212,30 @@ func (s *Store) Len(key string) int {
 	return 0
 }
 
-// Record saves an answer. The first answer recorded for a key in a run replaces whatever the
-// file held; later ones in the same run are added after it, so a request asked three times
-// replays three answers in order.
+// Record saves an answer under a match key. The first answer recorded for a key in a run
+// replaces whatever the file held; later ones in the same run are added after it, so a request
+// asked three times replays three answers in order. A request that already has a recording
+// keeps its file, even if the ignore list has changed since it was made.
 func (s *Store) Record(key string, req Request, resp Response) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.byKey[key]
-	if !ok || !s.recorded[key] {
-		// Keep the existing replay position so auto mode can fill the end of a sequence.
-		if ok && s.next[key] > 0 {
-			c.Responses = append(c.Responses[:s.next[key]], resp)
-			s.next[key]++
-		} else {
-			file := ""
-			if ok {
-				file = c.file
-			}
-			c = &Cassette{Version: Version, Key: key, Request: req, Responses: []Response{resp}, file: file}
-			s.byKey[key] = c
-			s.next[key] = 1
-		}
-	} else {
+	switch {
+	case ok && s.recorded[key]:
 		c.Responses = append(c.Responses, resp)
 		s.next[key] = len(c.Responses)
+	case ok && s.next[key] > 0:
+		// Auto mode replayed the start of the sequence and is now filling in its end.
+		c.Responses = append(c.Responses[:s.next[key]:s.next[key]], resp)
+		s.next[key]++
+	default:
+		file, fileKey := "", key
+		if ok {
+			file, fileKey = c.file, c.Key
+		}
+		c = &Cassette{Version: Version, Key: fileKey, Request: req, Responses: []Response{resp}, file: file}
+		s.byKey[key] = c
+		s.next[key] = 1
 	}
 	s.recorded[key] = true
 	s.used[key] = true
@@ -242,6 +263,7 @@ func (s *Store) write(c *Cassette) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	s.files[c.file] = c
 	return nil
 }
 
@@ -259,19 +281,25 @@ func Marshal(c *Cassette) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Used lists the keys replayed or recorded so far, sorted.
+// Used lists the file keys of the cassettes replayed or recorded so far, sorted. These are the
+// keys written in the files, which is what prune compares with.
 func (s *Store) Used() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return sortedKeys(s.used)
+	keys := map[string]bool{}
+	for k := range s.used {
+		keys[s.byKey[k].Key] = true
+	}
+	return sortedKeys(keys)
 }
 
-// All returns every cassette, sorted by file name.
+// All returns every cassette in the directory, sorted by file name, including any that no
+// longer answer because a newer one matches the same request.
 func (s *Store) All() []*Cassette {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]*Cassette, 0, len(s.byKey))
-	for _, c := range s.byKey {
+	out := make([]*Cassette, 0, len(s.files))
+	for _, c := range s.files {
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].file < out[j].file })
@@ -293,7 +321,7 @@ func (s *Store) SamePath(method, path string) []Candidate {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Candidate
-	for _, c := range s.byKey {
+	for _, c := range s.files {
 		if c.Request.Method == method && c.Request.Path == path {
 			out = append(out, Candidate{File: c.file, Request: c.Request})
 		}

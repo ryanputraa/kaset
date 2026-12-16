@@ -48,13 +48,12 @@ const DefaultMaxBodyBytes = 64 << 20
 
 // Proxy is an http.Handler that records and replays the requests it receives.
 type Proxy struct {
+	// Store holds the recordings, and its ignore list decides which body fields matching skips.
 	Store *cassette.Store
 	// Upstream is the real API's base URL. A request for /chat/completions is forwarded to the
 	// upstream path with /chat/completions added, and any query on Upstream is kept.
 	Upstream *url.URL
 	Mode     Mode
-	// Ignore lists JSON body fields left out of the match, e.g. "user" or "metadata.trace_id".
-	Ignore []string
 	// RecordErrors also saves answers that usually say more about the moment or the setup than
 	// about the request: 401, 403, 408, 429 and 5xx.
 	RecordErrors bool
@@ -114,7 +113,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := r.URL.EscapedPath()
 	ctype := r.Header.Get("Content-Type")
-	key := cassette.Key(r.Method, path, r.URL.RawQuery, ctype, body, p.Ignore)
+	key := p.Store.Key(r.Method, path, r.URL.RawQuery, ctype, body)
 
 	if p.Mode == Replay || p.Mode == Auto {
 		// Auto mode never repeats: a call beyond the recorded sequence is new, so it is
@@ -363,11 +362,12 @@ func (p *Proxy) explainMiss(method, path, query, ctype string, body []byte, key 
 	if len(candidates) == 0 {
 		return base + " Nothing was recorded for this path yet; record it with -mode record or -mode auto."
 	}
-	mine := cassette.CanonicalBody(ctype, body, p.Ignore)
+	ignore := p.Store.Ignore()
+	mine := cassette.CanonicalBody(ctype, body, ignore)
 	var best []string
 	var closest cassette.Candidate
 	for i, c := range candidates {
-		theirs := cassette.CanonicalBody(c.Request.Header["Content-Type"], c.Request.Body.Bytes(), p.Ignore)
+		theirs := cassette.CanonicalBody(c.Request.Header["Content-Type"], c.Request.Body.Bytes(), ignore)
 		d := cassette.Differences(theirs, mine, 5)
 		if i == 0 || len(d) < len(best) {
 			best, closest = d, c

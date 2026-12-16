@@ -128,12 +128,12 @@ func (f *proxyFlags) build(stderr io.Writer) (*proxy.Proxy, error) {
 	if err != nil || up.Scheme == "" || up.Host == "" {
 		return nil, fmt.Errorf("upstream %q is not a URL like https://api.example.com/v1", f.upstream)
 	}
-	store, err := cassette.Open(f.dir)
+	store, err := cassette.Open(f.dir, f.ignore...)
 	if err != nil {
 		return nil, err
 	}
 	p := &proxy.Proxy{
-		Store: store, Upstream: up, Mode: mode, Ignore: f.ignore,
+		Store: store, Upstream: up, Mode: mode,
 		RecordErrors: f.recordErrors, NoRepeat: f.noRepeat, EventDelay: f.eventDelay,
 		Client: &http.Client{Timeout: 10 * time.Minute},
 		Log:    stderr,

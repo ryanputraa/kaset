@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestKeyIgnoresOrderAndFields(t *testing.T) {
@@ -71,13 +72,14 @@ func TestStoreSequencesAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := Request{Method: "POST", Path: "/v1/chat/completions", Body: NewBody([]byte(`{"q":1}`), "application/json")}
+	k1 := keyOf(s, req)
 	for i := 1; i <= 3; i++ {
-		if err := s.Record("k1", req, Response{Status: 200, Body: NewBody([]byte(`{"n":`+string(rune('0'+i))+`}`), "application/json")}); err != nil {
+		if err := s.Record(k1, req, Response{Status: 200, Body: NewBody([]byte(`{"n":`+string(rune('0'+i))+`}`), "application/json")}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	files, _ := os.ReadDir(dir)
-	if len(files) != 1 || files[0].Name() != "chat-completions_k1.json" {
+	if len(files) != 1 || files[0].Name() != "chat-completions_"+k1+".json" {
 		t.Fatalf("files: %v", files)
 	}
 	data, _ := os.ReadFile(filepath.Join(dir, files[0].Name()))
@@ -91,7 +93,7 @@ func TestStoreSequencesAndReload(t *testing.T) {
 	}
 	var got []string
 	for range 4 {
-		r, ok := again.Next("k1", true)
+		r, ok := again.Next(k1, true)
 		if !ok {
 			t.Fatal("miss")
 		}
@@ -100,19 +102,19 @@ func TestStoreSequencesAndReload(t *testing.T) {
 	if !reflect.DeepEqual(got, []string{`{"n":1}`, `{"n":2}`, `{"n":3}`, `{"n":3}`}) {
 		t.Fatalf("sequence: %v", got)
 	}
-	if _, ok := again.Next("k1", false); ok {
+	if _, ok := again.Next(k1, false); ok {
 		t.Fatal("no-repeat should miss once the sequence is used up")
 	}
 	if _, ok := again.Next("nope", true); ok {
 		t.Fatal("unknown key replayed")
 	}
-	if !reflect.DeepEqual(again.Used(), []string{"k1"}) {
+	if !reflect.DeepEqual(again.Used(), []string{k1}) {
 		t.Fatalf("used: %v", again.Used())
 	}
 
 	// Recording in a new run (record mode replays nothing first) replaces the old sequence.
 	fresh, _ := Open(dir)
-	if err := fresh.Record("k1", req, Response{Status: 201}); err != nil {
+	if err := fresh.Record(k1, req, Response{Status: 201}); err != nil {
 		t.Fatal(err)
 	}
 	third, _ := Open(dir)
@@ -125,13 +127,14 @@ func TestAutoFillsTheEndOfASequence(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	req := Request{Method: "POST", Path: "/x"}
-	mustRecord(t, s, "k", req, Response{Status: 200})
+	k := keyOf(s, req)
+	mustRecord(t, s, k, req, Response{Status: 200})
 
 	run2, _ := Open(dir)
-	if _, ok := run2.Next("k", false); !ok {
+	if _, ok := run2.Next(k, false); !ok {
 		t.Fatal("first call should replay")
 	}
-	mustRecord(t, run2, "k", req, Response{Status: 202}) // second call was new, so auto recorded it
+	mustRecord(t, run2, k, req, Response{Status: 202}) // second call was new, so auto recorded it
 	run3, _ := Open(dir)
 	if c := run3.All()[0]; len(c.Responses) != 2 || c.Responses[1].Status != 202 {
 		t.Fatalf("responses: %+v", c.Responses)
@@ -177,6 +180,10 @@ func TestFileName(t *testing.T) {
 			t.Errorf("%s: %s", path, got)
 		}
 	}
+}
+
+func keyOf(s *Store, req Request) string {
+	return s.Key(req.Method, req.Path, req.Query, req.Header["Content-Type"], req.Body.Bytes())
 }
 
 func mustRecord(t *testing.T, s *Store, key string, req Request, resp Response) {
@@ -286,8 +293,10 @@ func TestFilesKeepMarkupReadable(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	reply := `{"content":"<think>a & b</think>"}`
-	mustRecord(t, s, "k", Request{Method: "POST", Path: "/x"}, Response{Status: 200, Body: NewBody([]byte(reply), ct)})
-	data, err := os.ReadFile(filepath.Join(dir, "x_k.json"))
+	req := Request{Method: "POST", Path: "/x"}
+	k := keyOf(s, req)
+	mustRecord(t, s, k, req, Response{Status: 200, Body: NewBody([]byte(reply), ct)})
+	data, err := os.ReadFile(filepath.Join(dir, "x_"+k+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +304,7 @@ func TestFilesKeepMarkupReadable(t *testing.T) {
 		t.Fatalf("file:\n%s", data)
 	}
 	again, _ := Open(dir)
-	if r, _ := again.Next("k", true); string(r.Body.Bytes()) != reply {
+	if r, _ := again.Next(k, true); string(r.Body.Bytes()) != reply {
 		t.Fatalf("replayed %s", r.Body.Bytes())
 	}
 }
@@ -372,5 +381,45 @@ func TestDifferencesInShape(t *testing.T) {
 		if got := Differences([]byte(c.a), []byte(c.b), 2); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s vs %s: got %v, want %v", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+// Regression: -ignore was applied only when hashing, so adding a field to the ignore list (the
+// fix a miss suggests) orphaned every recording made before.
+func TestChangingTheIgnoreListKeepsRecordings(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	h := map[string]string{"Content-Type": ct}
+	older := Request{Method: "POST", Path: "/chat", Header: h, Body: NewBody([]byte(`{"q":"hi","trace":"1"}`), ct)}
+	newer := Request{Method: "POST", Path: "/chat", Header: h, Body: NewBody([]byte(`{"q":"hi","trace":"2"}`), ct)}
+	mustRecord(t, s, keyOf(s, older), older, Response{Status: 200, DurationMS: 1})
+	// Make the second recording clearly newer than the first.
+	s.byKey[keyOf(s, older)].Recorded = time.Unix(0, 0).UTC()
+	if err := s.write(s.byKey[keyOf(s, older)]); err != nil {
+		t.Fatal(err)
+	}
+	mustRecord(t, s, keyOf(s, newer), newer, Response{Status: 200, DurationMS: 2})
+
+	ignoring, err := Open(dir, "trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := Request{Method: "POST", Path: "/chat", Header: h, Body: NewBody([]byte(`{"trace":"3","q":"hi"}`), ct)}
+	k := keyOf(ignoring, probe)
+	r, ok := ignoring.Next(k, true)
+	if !ok || r.DurationMS != 2 {
+		t.Fatalf("with trace ignored, the newest recording should answer: %v %+v", ok, r)
+	}
+	if len(ignoring.All()) != 2 {
+		t.Fatal("the shadowed recording should still be listed")
+	}
+	// Used and re-recorded cassettes keep the key and file they were saved under.
+	mustRecord(t, ignoring, k, probe, Response{Status: 201})
+	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+	if len(files) != 2 {
+		t.Fatalf("re-recording made a new file: %v", files)
+	}
+	if used := ignoring.Used(); len(used) != 1 || used[0] != keyOf(s, newer) {
+		t.Fatalf("used: %v, want the file key %s", used, keyOf(s, newer))
 	}
 }

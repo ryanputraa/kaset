@@ -63,11 +63,11 @@ func setup(t *testing.T, mode Mode, dir string) (*Proxy, *fakeModel, string) {
 	up := httptest.NewServer(model)
 	t.Cleanup(up.Close)
 	base, _ := url.Parse(up.URL + "/v1")
-	store, err := cassette.Open(dir)
+	store, err := cassette.Open(dir, "user")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Proxy{Store: store, Upstream: base, Mode: mode, Ignore: []string{"user"}}
+	p := &Proxy{Store: store, Upstream: base, Mode: mode}
 	srv := httptest.NewServer(p)
 	t.Cleanup(srv.Close)
 	return p, model, srv.URL
