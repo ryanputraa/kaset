@@ -509,7 +509,16 @@ func diff(at string, a, b any, out *[]string, limit int) {
 			if at != "" {
 				p = at + "." + k
 			}
-			diff(p, ta[k], tb[k], out, limit)
+			x, inA := ta[k]
+			y, inB := tb[k]
+			if inA != inB {
+				// A field set to null and a missing field are different requests.
+				if len(*out) < limit {
+					*out = append(*out, p)
+				}
+				continue
+			}
+			diff(p, x, y, out, limit)
 		}
 	case []any:
 		tb, ok := b.([]any)
@@ -519,14 +528,15 @@ func diff(at string, a, b any, out *[]string, limit int) {
 		}
 		n := max(len(ta), len(tb))
 		for i := 0; i < n; i++ {
-			var x, y any
-			if i < len(ta) {
-				x = ta[i]
+			p := fmt.Sprintf("%s[%d]", at, i)
+			if i >= len(ta) || i >= len(tb) {
+				// An extra item differs even when it is null.
+				if len(*out) < limit {
+					*out = append(*out, p)
+				}
+				continue
 			}
-			if i < len(tb) {
-				y = tb[i]
-			}
-			diff(fmt.Sprintf("%s[%d]", at, i), x, y, out, limit)
+			diff(p, ta[i], tb[i], out, limit)
 		}
 	default:
 		ja, _ := json.Marshal(a)

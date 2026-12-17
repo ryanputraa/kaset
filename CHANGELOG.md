@@ -14,6 +14,11 @@ All notable changes to Reverb are listed here. The format follows
   `REVERB_URL`, recordings default to `.reverb`, the response header is `X-Reverb`, and error
   types are `reverb_miss`, `reverb_error` and `reverb_upstream`.
 
+### Fixed
+
+- A miss caused by a field set to `null` where the recording has none (or the other way
+  round) now names that field, instead of blaming a different query string.
+
 ## [0.1.0] - 2026-12-16
 
 The first release.

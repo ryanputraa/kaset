@@ -423,3 +423,22 @@ func TestChangingTheIgnoreListKeepsRecordings(t *testing.T) {
 		t.Fatalf("used: %v, want the file key %s", used, keyOf(s, newer))
 	}
 }
+
+// Regression: a field set to null and a missing field compared equal, so a miss caused by
+// "tools": null was explained as a different query string.
+func TestDifferencesSeeNullAgainstMissing(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want []string
+	}{
+		{`{"a":1}`, `{"a":1,"tools":null}`, []string{"tools"}},
+		{`{"a":1,"tools":null}`, `{"a":1}`, []string{"tools"}},
+		{`{"a":[1]}`, `{"a":[1,null]}`, []string{"a[1]"}},
+		{`{"a":null}`, `{"a":null}`, nil},
+	}
+	for _, c := range cases {
+		if got := Differences([]byte(c.a), []byte(c.b), 5); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s vs %s: got %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
