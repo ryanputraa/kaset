@@ -13,14 +13,14 @@ import (
 	"testing"
 )
 
-// TestHelperChild is not a real test: kaset run starts the test binary again with
-// KASET_TEST_CHILD set, and it then plays the part of the program under test.
+// TestHelperChild is not a real test: reverb run starts the test binary again with
+// REVERB_TEST_CHILD set, and it then plays the part of the program under test.
 func TestHelperChild(t *testing.T) {
-	if os.Getenv("KASET_TEST_CHILD") == "" {
+	if os.Getenv("REVERB_TEST_CHILD") == "" {
 		t.Skip("helper process")
 	}
 	base := os.Getenv("OPENAI_BASE_URL")
-	for _, q := range strings.Split(os.Getenv("KASET_TEST_QUESTIONS"), ",") {
+	for _, q := range strings.Split(os.Getenv("REVERB_TEST_QUESTIONS"), ",") {
 		req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
 			strings.NewReader(fmt.Sprintf(`{"model":"m","messages":[{"role":"user","content":%q}]}`, q)))
 		req.Header.Set("Content-Type", "application/json")
@@ -34,7 +34,7 @@ func TestHelperChild(t *testing.T) {
 		resp.Body.Close()
 		fmt.Printf("%d %s\n", resp.StatusCode, body)
 	}
-	fmt.Println("key:", os.Getenv("OPENAI_API_KEY"), "mode:", os.Getenv("KASET_MODE"))
+	fmt.Println("key:", os.Getenv("OPENAI_API_KEY"), "mode:", os.Getenv("REVERB_MODE"))
 	os.Exit(0)
 }
 
@@ -50,13 +50,13 @@ func upstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	return srv, &calls
 }
 
-func runKaset(t *testing.T, questions string, args ...string) (int, string, string) {
+func runReverb(t *testing.T, questions string, args ...string) (int, string, string) {
 	t.Helper()
-	t.Setenv("KASET_TEST_CHILD", "1")
-	t.Setenv("KASET_TEST_QUESTIONS", questions)
+	t.Setenv("REVERB_TEST_CHILD", "1")
+	t.Setenv("REVERB_TEST_QUESTIONS", questions)
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("CI", "")
-	t.Setenv("KASET_MODE", "")
+	t.Setenv("REVERB_MODE", "")
 	var out, errOut bytes.Buffer
 	full := append([]string{"run"}, args...)
 	full = append(full, "--", os.Args[0], "-test.run=^TestHelperChild$")
@@ -68,7 +68,7 @@ func TestRunRecordsThenReplaysOffline(t *testing.T) {
 	up, calls := upstream(t)
 	dir := filepath.Join(t.TempDir(), "rec")
 
-	code, out, errOut := runKaset(t, "hi,bye", "-dir", dir, "-upstream", up.URL)
+	code, out, errOut := runReverb(t, "hi,bye", "-dir", dir, "-upstream", up.URL)
 	if code != 0 || strings.Count(out, `200 {"answer":"live"`) != 2 || calls.Load() != 2 {
 		t.Fatalf("auto run: %d\n%s\n%s", code, out, errOut)
 	}
@@ -77,19 +77,19 @@ func TestRunRecordsThenReplaysOffline(t *testing.T) {
 	}
 
 	up.Close() // from here on the network is gone
-	code, out, errOut = runKaset(t, "hi,bye", "-dir", dir, "-upstream", up.URL, "-mode", "replay", "-quiet")
+	code, out, errOut = runReverb(t, "hi,bye", "-dir", dir, "-upstream", up.URL, "-mode", "replay", "-quiet")
 	if code != 0 || strings.Count(out, `200 {"answer":"live"`) != 2 {
 		t.Fatalf("replay run: %d\n%s\n%s", code, out, errOut)
 	}
-	if !strings.Contains(out, "key: kaset-replay mode: replay") {
+	if !strings.Contains(out, "key: reverb-replay mode: replay") {
 		t.Fatalf("child env:\n%s", out)
 	}
 	if strings.Contains(errOut, "replay  POST") || strings.Contains(errOut, "replayed") {
 		t.Fatalf("-quiet still logged routine lines:\n%s", errOut)
 	}
 
-	// A new question has no recording: the child sees a 404 and kaset fails the run.
-	code, out, errOut = runKaset(t, "hi,new question", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
+	// A new question has no recording: the child sees a 404 and reverb fails the run.
+	code, out, errOut = runReverb(t, "hi,new question", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
 	if code != 1 || !strings.Contains(out, "404") || !strings.Contains(errOut, "differs in: messages[0].content") {
 		t.Fatalf("miss: %d\n%s\n%s", code, out, errOut)
 	}
@@ -101,7 +101,7 @@ func TestRunRecordsThenReplaysOffline(t *testing.T) {
 func TestLsShowPrune(t *testing.T) {
 	up, _ := upstream(t)
 	dir := filepath.Join(t.TempDir(), "rec")
-	runKaset(t, "one,two", "-dir", dir, "-upstream", up.URL)
+	runReverb(t, "one,two", "-dir", dir, "-upstream", up.URL)
 
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"ls", "-dir", dir}, &out, &errOut); code != 0 || strings.Count(out.String(), "chat-completions_") != 2 {
@@ -119,7 +119,7 @@ func TestLsShowPrune(t *testing.T) {
 	}
 
 	// The next run asks only "one", so "two" is no longer used.
-	runKaset(t, "one", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
+	runReverb(t, "one", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
 	out.Reset()
 	Main([]string{"prune", "-dir", dir, "-dry-run"}, &out, &errOut)
 	if !strings.Contains(out.String(), "Would delete 1 of 2 recordings.") {
@@ -153,7 +153,7 @@ func TestUsageErrors(t *testing.T) {
 		t.Errorf("prune without a run: %d", code)
 	}
 	out.Reset()
-	if Main([]string{"version"}, &out, &errOut) != 0 || out.String() != "kaset dev\n" {
+	if Main([]string{"version"}, &out, &errOut) != 0 || out.String() != "reverb dev\n" {
 		t.Errorf("version: %q", out.String())
 	}
 }
@@ -182,7 +182,7 @@ func TestHelpText(t *testing.T) {
 	}
 	var out, errOut bytes.Buffer
 	Main([]string{"run", "-h"}, &out, &errOut)
-	for _, want := range []string{"-ignore", "$KASET_IGNORE", "-record-errors", "OPENAI_BASE_URL={url}"} {
+	for _, want := range []string{"-ignore", "$REVERB_IGNORE", "-record-errors", "OPENAI_BASE_URL={url}"} {
 		if !strings.Contains(errOut.String(), want) {
 			t.Errorf("run -h lacks %q", want)
 		}
@@ -192,20 +192,20 @@ func TestHelpText(t *testing.T) {
 func TestIgnoreFromEnvironment(t *testing.T) {
 	up, calls := upstream(t)
 	dir := filepath.Join(t.TempDir(), "rec")
-	if code, out, errOut := runKaset(t, "first question", "-dir", dir, "-upstream", up.URL); code != 0 {
+	if code, out, errOut := runReverb(t, "first question", "-dir", dir, "-upstream", up.URL); code != 0 {
 		t.Fatalf("record: %d\n%s\n%s", code, out, errOut)
 	}
-	t.Setenv("KASET_IGNORE", " messages.0.content , ")
-	code, out, errOut := runKaset(t, "another question", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
+	t.Setenv("REVERB_IGNORE", " messages.0.content , ")
+	code, out, errOut := runReverb(t, "another question", "-dir", dir, "-upstream", up.URL, "-mode", "replay")
 	if code != 0 || calls.Load() != 1 {
-		t.Fatalf("replay with KASET_IGNORE: %d\n%s\n%s", code, out, errOut)
+		t.Fatalf("replay with REVERB_IGNORE: %d\n%s\n%s", code, out, errOut)
 	}
 }
 
 func TestShow(t *testing.T) {
 	up, _ := upstream(t)
 	dir := filepath.Join(t.TempDir(), "rec")
-	runKaset(t, "one", "-dir", dir, "-upstream", up.URL)
+	runReverb(t, "one", "-dir", dir, "-upstream", up.URL)
 	var out, errOut bytes.Buffer
 	Main([]string{"ls", "-dir", dir}, &out, &errOut)
 	name := strings.Fields(out.String())[0]
@@ -282,7 +282,7 @@ func TestBrokenRecordingsAreReported(t *testing.T) {
 func TestEmptyRunKeepsTheUsedList(t *testing.T) {
 	up, _ := upstream(t)
 	dir := filepath.Join(t.TempDir(), "rec")
-	runKaset(t, "one", "-dir", dir, "-upstream", up.URL)
+	runReverb(t, "one", "-dir", dir, "-upstream", up.URL)
 	before, err := os.ReadFile(filepath.Join(dir, usedFile))
 	if err != nil {
 		t.Fatal(err)

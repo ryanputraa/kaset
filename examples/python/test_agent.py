@@ -1,10 +1,10 @@
-"""A pytest suite that calls a model, made fast and repeatable with kaset.
+"""A pytest suite that calls a model, made fast and repeatable with Reverb.
 
 First run (records, needs a key and the network):
-    kaset run -- pytest examples/python
+    reverb run -- pytest examples/python
 
 Every run after that, and in CI (no key, no network):
-    kaset run -mode replay -- pytest examples/python
+    reverb run -mode replay -- pytest examples/python
 """
 
 import os
@@ -17,7 +17,7 @@ MODEL = os.environ.get("MODEL", "gpt-4o-mini")
 
 @pytest.fixture(scope="module")
 def client():
-    # kaset run sets OPENAI_BASE_URL, so the client talks to the proxy without code changes.
+    # reverb run sets OPENAI_BASE_URL, so the client talks to the proxy without code changes.
     return OpenAI()
 
 

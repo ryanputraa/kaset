@@ -1,9 +1,9 @@
-/kaset
+/reverb
 /dist/
 coverage.out
 
 # Made by trying the example; recordings belong in your own project, not here.
-/.kaset/
-/examples/python/.kaset/
+/.reverb/
+/examples/python/.reverb/
 __pycache__/
 .pytest_cache/

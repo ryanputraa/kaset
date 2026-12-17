@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ryanputraa/kaset/internal/cassette"
+	"github.com/ryanputraa/reverb/internal/cassette"
 )
 
 // Mode says what the proxy does with a request.
@@ -103,12 +103,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		p.fail(w, http.StatusBadRequest, "could not read the request body: "+err.Error(), "kaset_error")
+		p.fail(w, http.StatusBadRequest, "could not read the request body: "+err.Error(), "reverb_error")
 		return
 	}
 	if int64(len(body)) > limit {
 		p.fail(w, http.StatusRequestEntityTooLarge,
-			fmt.Sprintf("the request body is larger than kaset's limit of %d bytes", limit), "kaset_error")
+			fmt.Sprintf("the request body is larger than reverb's limit of %d bytes", limit), "reverb_error")
 		return
 	}
 	path := r.URL.EscapedPath()
@@ -129,7 +129,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.missed.Add(1)
 			msg := p.explainMiss(r.Method, path, r.URL.RawQuery, ctype, body, key)
 			p.warn("MISS    %s %s  %s\n        %s", r.Method, path, key, msg)
-			p.fail(w, http.StatusNotFound, msg, "kaset_miss")
+			p.fail(w, http.StatusNotFound, msg, "reverb_miss")
 			return
 		}
 	}
@@ -144,7 +144,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, path string, bod
 
 	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
 	if err != nil {
-		p.fail(w, http.StatusBadGateway, err.Error(), "kaset_error")
+		p.fail(w, http.StatusBadGateway, err.Error(), "reverb_error")
 		return
 	}
 	out.Header = r.Header.Clone()
@@ -159,7 +159,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, path string, bod
 	resp, err := client.Do(out)
 	if err != nil {
 		p.warn("upstream request for %s %s failed: %v", r.Method, path, err)
-		p.fail(w, http.StatusBadGateway, "upstream request failed: "+err.Error(), "kaset_upstream")
+		p.fail(w, http.StatusBadGateway, "upstream request failed: "+err.Error(), "reverb_upstream")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -179,7 +179,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, path string, bod
 			upstreamBody = bytes.NewReader(nil)
 		case err != nil:
 			p.warn("upstream sent a gzip body for %s %s that could not be read: %v", r.Method, path, err)
-			p.fail(w, http.StatusBadGateway, "upstream sent a gzip body kaset could not read: "+err.Error(), "kaset_upstream")
+			p.fail(w, http.StatusBadGateway, "upstream sent a gzip body reverb could not read: "+err.Error(), "reverb_upstream")
 			return
 		default:
 			defer func() { _ = gz.Close() }()
@@ -196,7 +196,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, path string, bod
 	}
 	removeHopHeaders(w.Header())
 	w.Header().Del("Content-Length")
-	w.Header().Set("X-Kaset", string(p.Mode))
+	w.Header().Set("X-Reverb", string(p.Mode))
 	w.WriteHeader(resp.StatusCode)
 
 	rec := cassette.Response{Status: resp.StatusCode, Header: keep(resp.Header)}
@@ -325,7 +325,7 @@ func (p *Proxy) writeRecorded(w http.ResponseWriter, r *http.Request, resp casse
 	for k, v := range resp.Header {
 		w.Header().Set(k, v)
 	}
-	w.Header().Set("X-Kaset", "replay")
+	w.Header().Set("X-Reverb", "replay")
 	if len(resp.Events) > 0 {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(resp.Status)
@@ -353,9 +353,9 @@ func (p *Proxy) writeRecorded(w http.ResponseWriter, r *http.Request, resp casse
 
 // explainMiss says why a request has no recording: usually a field in the body changed.
 func (p *Proxy) explainMiss(method, path, query, ctype string, body []byte, key string) string {
-	base := fmt.Sprintf("kaset has no recording for %s %s (key %s).", method, path, key)
+	base := fmt.Sprintf("reverb has no recording for %s %s (key %s).", method, path, key)
 	if n := p.Store.Len(key); n > 0 {
-		return fmt.Sprintf("kaset has a recording for %s %s (key %s), but its %d recorded answer(s) were all replayed already and -no-repeat is set. Record again with -mode record to capture every call.",
+		return fmt.Sprintf("reverb has a recording for %s %s (key %s), but its %d recorded answer(s) were all replayed already and -no-repeat is set. Record again with -mode record to capture every call.",
 			method, path, key, n)
 	}
 	candidates := p.Store.SamePath(method, path)
@@ -384,7 +384,7 @@ func (p *Proxy) explainMiss(method, path, query, ctype string, body []byte, key 
 func (p *Proxy) fail(w http.ResponseWriter, status int, msg, kind string) {
 	// The shape of an OpenAI-style error, so client libraries show the message.
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Kaset", "error")
+	w.Header().Set("X-Reverb", "error")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": msg, "type": kind}})
 }
@@ -403,7 +403,7 @@ func (p *Proxy) warn(format string, args ...any) {
 	}
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
-	_, _ = fmt.Fprintf(p.Log, "kaset: "+format+"\n", args...)
+	_, _ = fmt.Fprintf(p.Log, "reverb: "+format+"\n", args...)
 }
 
 func keep(h http.Header) map[string]string {

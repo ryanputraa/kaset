@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryanputraa/kaset/internal/cassette"
+	"github.com/ryanputraa/reverb/internal/cassette"
 )
 
 // fakeModel stands in for a model API. It counts calls and answers with the call number, so a
@@ -93,7 +93,7 @@ func TestRecordThenReplay(t *testing.T) {
 	dir := t.TempDir()
 	p, model, base := setup(t, Record, dir)
 	code, body, hdr := post(t, base, "/chat/completions", chat)
-	if code != 200 || !strings.Contains(body, `"call": 1`) || hdr.Get("X-Kaset") != "record" {
+	if code != 200 || !strings.Contains(body, `"call": 1`) || hdr.Get("X-Reverb") != "record" {
 		t.Fatalf("record: %d %s %v", code, body, hdr)
 	}
 	if model.lastKey.Load() != "Bearer sk-real-key" {
@@ -118,7 +118,7 @@ func TestRecordThenReplay(t *testing.T) {
 	// A different "user" and key order still match, since "user" is ignored.
 	code, body, hdr = post(t, base2, "/chat/completions",
 		`{"user":"run-2","messages":[{"content":"hi","role":"user"}],"model":"small"}`)
-	if code != 200 || body != `{"path":"/v1/chat/completions","call":1}` || hdr.Get("X-Kaset") != "replay" {
+	if code != 200 || body != `{"path":"/v1/chat/completions","call":1}` || hdr.Get("X-Reverb") != "replay" {
 		t.Fatalf("replay: %d %q %v", code, body, hdr)
 	}
 	if hdr.Get("Content-Type") != "application/json" || model2.calls.Load() != 0 {
@@ -148,7 +148,7 @@ func TestReplayMissExplainsTheDifference(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &e); err != nil {
 		t.Fatal(err)
 	}
-	if e.Error.Type != "kaset_miss" || !strings.Contains(e.Error.Message, "differs in: messages[0].content") {
+	if e.Error.Type != "reverb_miss" || !strings.Contains(e.Error.Message, "differs in: messages[0].content") {
 		t.Fatalf("error: %+v", e)
 	}
 	if !strings.Contains(log.String(), "MISS    POST /chat/completions") || p.Stats().Missed != 1 {
@@ -271,7 +271,7 @@ func TestPassthroughAndUpstreamDown(t *testing.T) {
 	dead.Close()
 	p.Upstream = deadURL
 	code, body, _ := post(t, base, "/x", "{}")
-	if code != 502 || !strings.Contains(body, "kaset_upstream") {
+	if code != 502 || !strings.Contains(body, "reverb_upstream") {
 		t.Fatalf("upstream down: %d %s", code, body)
 	}
 }
@@ -546,7 +546,7 @@ func TestBodiesThatAreNotJSON(t *testing.T) {
 		}
 		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
-		return resp.Header.Get("X-Kaset") + " " + string(b)
+		return resp.Header.Get("X-Reverb") + " " + string(b)
 	}
 	for _, mode := range []Mode{Record, Replay} {
 		p.Mode = mode

@@ -1,4 +1,4 @@
-// Command kaset records the calls your code makes to a model API and replays them, so tests of
+// Command reverb records the calls your code makes to a model API and replays them, so tests of
 // agents and prompts run offline, for free, and give the same answer every time.
 package main
 
@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryanputraa/kaset/internal/cassette"
-	"github.com/ryanputraa/kaset/internal/proxy"
+	"github.com/ryanputraa/reverb/internal/cassette"
+	"github.com/ryanputraa/reverb/internal/proxy"
 )
 
 var version = "dev"
@@ -37,28 +37,28 @@ func init() {
 	}
 }
 
-const usage = `kaset records the calls your code makes to a model API and replays them, so tests
+const usage = `reverb records the calls your code makes to a model API and replays them, so tests
 run offline, for free, and get the same answer every time.
 
 Usage:
-  kaset run [flags] -- command [args...]   run a command with the proxy in front of it
-  kaset serve [flags]                      run the proxy until Ctrl-C
-  kaset ls [-dir DIR]                      list recordings
-  kaset show [-dir DIR] NAME               print one recording, by key or file name prefix
-  kaset prune [-dir DIR] [-dry-run]        delete recordings the last run did not use
-  kaset version                            print the version
+  reverb run [flags] -- command [args...]   run a command with the proxy in front of it
+  reverb serve [flags]                      run the proxy until Ctrl-C
+  reverb ls [-dir DIR]                      list recordings
+  reverb show [-dir DIR] NAME               print one recording, by key or file name prefix
+  reverb prune [-dir DIR] [-dry-run]        delete recordings the last run did not use
+  reverb version                            print the version
 
-Modes (-mode, or $KASET_MODE):
+Modes (-mode, or $REVERB_MODE):
   auto         replay what is recorded, record what is not (default, except under CI)
   replay       never touch the network; a call with no recording fails (default when $CI is set)
   record       forward every call and record it again
   passthrough  forward and record nothing
 
-Run "kaset run -h" or "kaset serve -h" for the proxy flags.
+Run "reverb run -h" or "reverb serve -h" for the proxy flags.
 `
 
 // usedFile lists the recordings the last run used, for prune.
-const usedFile = ".kaset-used"
+const usedFile = ".reverb-used"
 
 func main() {
 	os.Exit(Main(os.Args[1:], os.Stdout, os.Stderr))
@@ -85,13 +85,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	case "prune":
 		return cmdPrune(args[1:], stdout, stderr)
 	case "version", "-version", "--version":
-		fmt.Fprintln(stdout, "kaset", version)
+		fmt.Fprintln(stdout, "reverb", version)
 		return 0
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
-	fmt.Fprintf(stderr, "kaset: unknown command %q\n\n%s", args[0], usage)
+	fmt.Fprintf(stderr, "reverb: unknown command %q\n\n%s", args[0], usage)
 	return 2
 }
 
@@ -111,16 +111,16 @@ type proxyFlags struct {
 }
 
 func (f *proxyFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&f.dir, "dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept ($KASET_DIR)")
-	fs.StringVar(&f.mode, "mode", envOr("KASET_MODE", defaultMode()), "auto, replay, record or passthrough ($KASET_MODE; replay when $CI is set)")
-	fs.StringVar(&f.upstream, "upstream", envOr("KASET_UPSTREAM", "https://api.openai.com/v1"), "the real API's base URL ($KASET_UPSTREAM)")
-	for _, field := range strings.Split(os.Getenv("KASET_IGNORE"), ",") {
+	fs.StringVar(&f.dir, "dir", envOr("REVERB_DIR", ".reverb"), "where recordings are kept ($REVERB_DIR)")
+	fs.StringVar(&f.mode, "mode", envOr("REVERB_MODE", defaultMode()), "auto, replay, record or passthrough ($REVERB_MODE; replay when $CI is set)")
+	fs.StringVar(&f.upstream, "upstream", envOr("REVERB_UPSTREAM", "https://api.openai.com/v1"), "the real API's base URL ($REVERB_UPSTREAM)")
+	for _, field := range strings.Split(os.Getenv("REVERB_IGNORE"), ",") {
 		if field = strings.TrimSpace(field); field != "" {
 			f.ignore = append(f.ignore, field)
 		}
 	}
 	fs.Var(&f.ignore, "ignore", "JSON body `field` left out of matching, e.g. user, metadata.trace_id, messages.*.id\n"+
-		"or messages.0.content (repeatable; adds to the comma-separated $KASET_IGNORE)")
+		"or messages.0.content (repeatable; adds to the comma-separated $REVERB_IGNORE)")
 	fs.BoolVar(&f.recordErrors, "record-errors", false, "also record 401, 403, 408, 429 and 5xx answers")
 	fs.BoolVar(&f.noRepeat, "no-repeat", false, "in replay mode, fail a call made more times than it was recorded")
 	fs.DurationVar(&f.eventDelay, "event-delay", 0, "pause between replayed stream events, e.g. 30ms")
@@ -170,16 +170,16 @@ func envOr(name, fallback string) string {
 // ---------------------------------------------------------------------------------------------
 
 func cmdRun(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("kaset run", flag.ContinueOnError)
+	fs := flag.NewFlagSet("reverb run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var pf proxyFlags
 	pf.register(fs)
 	var envs stringList
 	fs.Var(&envs, "env", "`NAME=VALUE` to set for the command, where {url} is the proxy's address\n(repeatable; default OPENAI_BASE_URL={url})")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, `Usage: kaset run [flags] -- command [args...]
+		fmt.Fprint(stderr, `Usage: reverb run [flags] -- command [args...]
 
-Starts the proxy on a free local port, runs the command with OPENAI_BASE_URL (and KASET_URL)
+Starts the proxy on a free local port, runs the command with OPENAI_BASE_URL (and REVERB_URL)
 pointing at it, and exits with the command's exit code. The run fails if any call had no
 recording, even when the command passed.
 
@@ -192,18 +192,18 @@ Flags:
 	}
 	command := fs.Args()
 	if len(command) == 0 {
-		fmt.Fprintln(stderr, "kaset run: no command given; put it after --")
+		fmt.Fprintln(stderr, "reverb run: no command given; put it after --")
 		return 2
 	}
 	p, err := pf.build(stderr)
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 2
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 1
 	}
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
@@ -213,27 +213,27 @@ Flags:
 	if len(envs) == 0 {
 		envs = stringList{"OPENAI_BASE_URL={url}"}
 	}
-	env := append(os.Environ(), "KASET_URL="+addr, "KASET_MODE="+string(p.Mode))
+	env := append(os.Environ(), "REVERB_URL="+addr, "REVERB_MODE="+string(p.Mode))
 	for _, e := range envs {
 		name, value, ok := strings.Cut(e, "=")
 		if !ok || name == "" {
-			fmt.Fprintf(stderr, "kaset: -env %q is not NAME=VALUE\n", e)
+			fmt.Fprintf(stderr, "reverb: -env %q is not NAME=VALUE\n", e)
 			return 2
 		}
 		env = append(env, name+"="+strings.ReplaceAll(value, "{url}", addr))
 	}
 	if p.Mode == proxy.Replay && os.Getenv("OPENAI_API_KEY") == "" {
 		// Client libraries refuse to start without a key, and replay needs no real one.
-		env = append(env, "OPENAI_API_KEY=kaset-replay")
+		env = append(env, "OPENAI_API_KEY=reverb-replay")
 	}
 
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdin, stdout, stderr, env
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 127
 	}
-	// Ctrl-C already reaches the command through the terminal, so kaset only waits for it to
+	// Ctrl-C already reaches the command through the terminal, so reverb only waits for it to
 	// finish. SIGTERM, which comes from a process manager rather than a terminal, is passed on.
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -254,29 +254,29 @@ Flags:
 
 	stats := p.Stats()
 	if !pf.quiet || stats.Missed > 0 {
-		fmt.Fprintf(stderr, "kaset: %s mode: %d replayed, %d recorded, %d forwarded, %d missed (recordings in %s)\n",
+		fmt.Fprintf(stderr, "reverb: %s mode: %d replayed, %d recorded, %d forwarded, %d missed (recordings in %s)\n",
 			p.Mode, stats.Replayed, stats.Recorded, stats.Forwarded, stats.Missed, pf.dir)
 	}
 	writeUsed(pf.dir, p.Store.Used(), p.Mode, stderr)
 
 	code := exitCode(waitErr, stderr)
 	if code == 0 && stats.Missed > 0 {
-		fmt.Fprintln(stderr, "kaset: the command passed, but some calls had no recording; failing so CI notices")
+		fmt.Fprintln(stderr, "reverb: the command passed, but some calls had no recording; failing so CI notices")
 		code = 1
 	}
 	return code
 }
 
 func cmdServe(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("kaset serve", flag.ContinueOnError)
+	fs := flag.NewFlagSet("reverb serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var pf proxyFlags
 	pf.register(fs)
 	listen := fs.String("listen", "127.0.0.1:8787", "address to listen on")
 	fs.Usage = func() {
-		fmt.Fprint(stderr, `Usage: kaset serve [flags]
+		fmt.Fprint(stderr, `Usage: reverb serve [flags]
 
-Runs the proxy until Ctrl-C, for a notebook, a dev server or anything not started by kaset run.
+Runs the proxy until Ctrl-C, for a notebook, a dev server or anything not started by reverb run.
 Point your client's base URL at the address it prints.
 
 Flags:
@@ -288,18 +288,18 @@ Flags:
 	}
 	p, err := pf.build(stderr)
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 2
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 1
 	}
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	fmt.Fprintf(stdout, "kaset %s mode on http://%s, %s\nPoint your client's base URL there; Ctrl-C to stop.\n",
+	fmt.Fprintf(stdout, "reverb %s mode on http://%s, %s\nPoint your client's base URL there; Ctrl-C to stop.\n",
 		p.Mode, ln.Addr(), destination(pf.upstream, p.Mode))
 	go func() {
 		<-ctx.Done()
@@ -308,16 +308,16 @@ Flags:
 		_ = srv.Shutdown(shutdown)
 	}()
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 1
 	}
 	s := p.Stats()
-	fmt.Fprintf(stderr, "kaset: %d replayed, %d recorded, %d forwarded, %d missed\n", s.Replayed, s.Recorded, s.Forwarded, s.Missed)
+	fmt.Fprintf(stderr, "reverb: %d replayed, %d recorded, %d forwarded, %d missed\n", s.Replayed, s.Recorded, s.Forwarded, s.Missed)
 	writeUsed(pf.dir, p.Store.Used(), p.Mode, stderr)
 	return 0
 }
 
-// exitCode turns the command's result into kaset's exit code: the command's own code, or 128
+// exitCode turns the command's result into reverb's exit code: the command's own code, or 128
 // plus the signal number when a signal ended it, as a shell reports it.
 func exitCode(waitErr error, stderr io.Writer) int {
 	if waitErr == nil {
@@ -325,7 +325,7 @@ func exitCode(waitErr error, stderr io.Writer) int {
 	}
 	var exit *exec.ExitError
 	if !errors.As(waitErr, &exit) {
-		fmt.Fprintln(stderr, "kaset:", waitErr)
+		fmt.Fprintln(stderr, "reverb:", waitErr)
 		return 1
 	}
 	if code := exit.ExitCode(); code >= 0 {
@@ -355,23 +355,23 @@ func writeUsed(dir string, used []string, mode proxy.Mode, stderr io.Writer) {
 		return
 	}
 	if err := os.WriteFile(filepath.Join(dir, usedFile), []byte(strings.Join(used, "\n")+"\n"), 0o644); err != nil {
-		fmt.Fprintln(stderr, "kaset: could not write", usedFile+":", err)
+		fmt.Fprintln(stderr, "reverb: could not write", usedFile+":", err)
 	}
 }
 
 // ---------------------------------------------------------------------------------------------
 
 func cmdLs(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("kaset ls", flag.ContinueOnError)
+	fs := flag.NewFlagSet("reverb ls", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := dirFlag(fs)
-	fs.Usage = subUsage(fs, "kaset ls [-dir DIR]", "Lists every recording: file, method, path, the status of each answer, and when it was recorded.")
+	fs.Usage = subUsage(fs, "reverb ls [-dir DIR]", "Lists every recording: file, method, path, the status of each answer, and when it was recorded.")
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
 	}
 	store, err := cassette.Open(*dir)
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 1
 	}
 	all := store.All()
@@ -394,20 +394,20 @@ func cmdLs(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdShow(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("kaset show", flag.ContinueOnError)
+	fs := flag.NewFlagSet("reverb show", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := dirFlag(fs)
-	fs.Usage = subUsage(fs, "kaset show [-dir DIR] NAME", "Prints one recording, the request and every answer, chosen by its key or file name,\nor any prefix of either that matches only one recording.")
+	fs.Usage = subUsage(fs, "reverb show [-dir DIR] NAME", "Prints one recording, the request and every answer, chosen by its key or file name,\nor any prefix of either that matches only one recording.")
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "kaset show: give one file name or key prefix")
+		fmt.Fprintln(stderr, "reverb show: give one file name or key prefix")
 		return 2
 	}
 	store, err := cassette.Open(*dir)
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 1
 	}
 	want := fs.Arg(0)
@@ -423,7 +423,7 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(matches) != 1 {
-		fmt.Fprintf(stderr, "kaset show: %d recordings match %q in %s; give more of the key or file name\n", len(matches), want, *dir)
+		fmt.Fprintf(stderr, "reverb show: %d recordings match %q in %s; give more of the key or file name\n", len(matches), want, *dir)
 		return 1
 	}
 	c := matches[0]
@@ -445,17 +445,17 @@ func cmdShow(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdPrune(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("kaset prune", flag.ContinueOnError)
+	fs := flag.NewFlagSet("reverb prune", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := dirFlag(fs)
-	fs.Usage = subUsage(fs, "kaset prune [-dir DIR] [-dry-run]", "Deletes the recordings that the last kaset run or kaset serve did not use. Run your\nwhole test suite through kaset first: recordings used only by tests you skipped are deleted.")
+	fs.Usage = subUsage(fs, "reverb prune [-dir DIR] [-dry-run]", "Deletes the recordings that the last reverb run or reverb serve did not use. Run your\nwhole test suite through reverb first: recordings used only by tests you skipped are deleted.")
 	dry := fs.Bool("dry-run", false, "list what would be deleted")
 	if err := fs.Parse(args); err != nil {
 		return flagExit(err)
 	}
 	data, err := os.ReadFile(filepath.Join(*dir, usedFile))
 	if err != nil {
-		fmt.Fprintf(stderr, "kaset prune: no %s in %s; run your tests through kaset run first\n", usedFile, *dir)
+		fmt.Fprintf(stderr, "reverb prune: no %s in %s; run your tests through reverb run first\n", usedFile, *dir)
 		return 1
 	}
 	used := map[string]bool{}
@@ -464,7 +464,7 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 	}
 	store, err := cassette.Open(*dir)
 	if err != nil {
-		fmt.Fprintln(stderr, "kaset:", err)
+		fmt.Fprintln(stderr, "reverb:", err)
 		return 1
 	}
 	var stale []string
@@ -481,7 +481,7 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 	for _, f := range stale {
 		if !*dry {
 			if err := os.Remove(f); err != nil {
-				fmt.Fprintln(stderr, "kaset:", err)
+				fmt.Fprintln(stderr, "reverb:", err)
 				return 1
 			}
 		}
@@ -494,7 +494,7 @@ func cmdPrune(args []string, stdout, stderr io.Writer) int {
 // ---------------------------------------------------------------------------------------------
 
 func dirFlag(fs *flag.FlagSet) *string {
-	return fs.String("dir", envOr("KASET_DIR", ".kaset"), "where recordings are kept ($KASET_DIR)")
+	return fs.String("dir", envOr("REVERB_DIR", ".reverb"), "where recordings are kept ($REVERB_DIR)")
 }
 
 func subUsage(fs *flag.FlagSet, synopsis, about string) func() {

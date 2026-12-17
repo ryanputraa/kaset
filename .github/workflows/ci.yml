@@ -54,12 +54,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install openai pytest
-      - run: go build -o kaset ./cmd/kaset
+      - run: go build -o reverb ./cmd/reverb
       - name: Record against the stand-in server, then replay with it stopped
         working-directory: examples/python
         run: |
           python fake_upstream.py 7399 &
           sleep 1
-          OPENAI_API_KEY=unused ../../kaset run -mode record -upstream http://127.0.0.1:7399/v1 -- pytest -q
+          OPENAI_API_KEY=unused ../../reverb run -mode record -upstream http://127.0.0.1:7399/v1 -- pytest -q
           kill %1
-          ../../kaset run -mode replay -upstream http://127.0.0.1:7399/v1 -- pytest -q
+          ../../reverb run -mode replay -upstream http://127.0.0.1:7399/v1 -- pytest -q

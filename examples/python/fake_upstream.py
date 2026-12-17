@@ -1,4 +1,4 @@
-"""A stand-in model server for trying kaset without an account.
+"""A stand-in model server for trying Reverb without an account.
 
     python fake_upstream.py 7399
 

@@ -1,3 +1,3 @@
-module github.com/ryanputraa/kaset
+module github.com/ryanputraa/reverb
 
 go 1.24

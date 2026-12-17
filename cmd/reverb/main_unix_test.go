@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// Regression: a command ended by a signal made kaset exit 1 instead of 128 plus the signal, as
+// Regression: a command ended by a signal made reverb exit 1 instead of 128 plus the signal, as
 // a shell would report it.
 func TestSignalExitCode(t *testing.T) {
 	var out, errOut bytes.Buffer
@@ -46,7 +46,7 @@ func TestServeUntilInterrupted(t *testing.T) {
 	up, calls := upstream(t)
 	dir := filepath.Join(t.TempDir(), "rec")
 	t.Setenv("CI", "")
-	t.Setenv("KASET_MODE", "")
+	t.Setenv("REVERB_MODE", "")
 	stdout := &lineWriter{lines: make(chan string, 1)}
 	var stderr bytes.Buffer
 	done := make(chan int)
@@ -108,12 +108,12 @@ func TestServeErrors(t *testing.T) {
 
 func TestCIDefaultsToReplay(t *testing.T) {
 	t.Setenv("CI", "true")
-	t.Setenv("KASET_MODE", "")
+	t.Setenv("REVERB_MODE", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("OPENAI_BASE_URL", "http://example.invalid")
 	var out, errOut bytes.Buffer
-	code := Main([]string{"run", "-dir", t.TempDir(), "--", "sh", "-c", `echo "$KASET_MODE $OPENAI_API_KEY $OPENAI_BASE_URL"`}, &out, &errOut)
-	if code != 0 || !strings.HasPrefix(out.String(), "replay kaset-replay http://127.0.0.1:") {
+	code := Main([]string{"run", "-dir", t.TempDir(), "--", "sh", "-c", `echo "$REVERB_MODE $OPENAI_API_KEY $OPENAI_BASE_URL"`}, &out, &errOut)
+	if code != 0 || !strings.HasPrefix(out.String(), "replay reverb-replay http://127.0.0.1:") {
 		t.Fatalf("exit %d: %q %s", code, out.String(), errOut.String())
 	}
 }

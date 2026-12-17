@@ -144,7 +144,7 @@ func TestAutoFillsTheEndOfASequence(t *testing.T) {
 func TestOpenRejectsForeignFiles(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "package.json"), `{"name":"x"}`)
-	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "not a kaset cassette") {
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "not a reverb cassette") {
 		t.Fatalf("err = %v", err)
 	}
 	if s, err := Open(filepath.Join(dir, "missing")); err != nil || len(s.All()) != 0 {
@@ -330,7 +330,7 @@ func TestOpenErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(dir, "notes.txt"), "not a cassette")
-	writeFile(t, filepath.Join(dir, ".kaset-used"), "k\n")
+	writeFile(t, filepath.Join(dir, ".reverb-used"), "k\n")
 	if s, err := Open(dir); err != nil || len(s.All()) != 0 {
 		t.Fatalf("other files should be skipped: %v", err)
 	}

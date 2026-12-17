@@ -166,7 +166,7 @@ func (s *Store) load() error {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		if c.Version != Version || c.Key == "" {
-			return fmt.Errorf("%s: not a kaset cassette (version %d)", path, c.Version)
+			return fmt.Errorf("%s: not a reverb cassette (version %d)", path, c.Version)
 		}
 		c.file = path
 		s.files[path] = c
