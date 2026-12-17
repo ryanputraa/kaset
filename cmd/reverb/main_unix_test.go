@@ -117,3 +117,17 @@ func TestCIDefaultsToReplay(t *testing.T) {
 		t.Fatalf("exit %d: %q %s", code, out.String(), errOut.String())
 	}
 }
+
+// Regression: in replay mode the stand-in key was added after the -env values, so it replaced
+// a key set with -env.
+func TestReplayKeepsAKeyGivenWithEnv(t *testing.T) {
+	t.Setenv("CI", "")
+	t.Setenv("REVERB_MODE", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	var out, errOut bytes.Buffer
+	code := Main([]string{"run", "-mode", "replay", "-dir", t.TempDir(), "-env", "OPENAI_API_KEY=sk-test", "--",
+		"sh", "-c", `echo "$OPENAI_API_KEY"`}, &out, &errOut)
+	if code != 0 || out.String() != "sk-test\n" {
+		t.Fatalf("exit %d: %q %s", code, out.String(), errOut.String())
+	}
+}

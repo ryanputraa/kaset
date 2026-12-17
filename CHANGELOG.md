@@ -20,6 +20,8 @@ All notable changes to Reverb are listed here. The format follows
   round) now names that field, instead of blaming a different query string.
 - Taking a field off the ignore list no longer lets a new recording overwrite an older one
   that was saved while the field was ignored; the new recording gets a file of its own.
+- In replay mode, `reverb run` no longer replaces an `OPENAI_API_KEY` given with `-env` by
+  its stand-in key.
 
 ## [0.1.0] - 2026-12-16
 

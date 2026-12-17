@@ -214,15 +214,20 @@ Flags:
 		envs = stringList{"OPENAI_BASE_URL={url}"}
 	}
 	env := append(os.Environ(), "REVERB_URL="+addr, "REVERB_MODE="+string(p.Mode))
+	keySet := os.Getenv("OPENAI_API_KEY") != ""
 	for _, e := range envs {
 		name, value, ok := strings.Cut(e, "=")
 		if !ok || name == "" {
 			fmt.Fprintf(stderr, "reverb: -env %q is not NAME=VALUE\n", e)
 			return 2
 		}
-		env = append(env, name+"="+strings.ReplaceAll(value, "{url}", addr))
+		value = strings.ReplaceAll(value, "{url}", addr)
+		env = append(env, name+"="+value)
+		if name == "OPENAI_API_KEY" {
+			keySet = value != ""
+		}
 	}
-	if p.Mode == proxy.Replay && os.Getenv("OPENAI_API_KEY") == "" {
+	if p.Mode == proxy.Replay && !keySet {
 		// Client libraries refuse to start without a key, and replay needs no real one.
 		env = append(env, "OPENAI_API_KEY=reverb-replay")
 	}
