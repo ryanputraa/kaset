@@ -229,7 +229,7 @@ func (s *Store) Record(key string, req Request, resp Response) error {
 		c.Responses = append(c.Responses[:s.next[key]:s.next[key]], resp)
 		s.next[key]++
 	default:
-		file, fileKey := "", key
+		file, fileKey := "", s.freeFileKey(req, key)
 		if ok {
 			file, fileKey = c.file, c.Key
 		}
@@ -241,6 +241,21 @@ func (s *Store) Record(key string, req Request, resp Response) error {
 	s.used[key] = true
 	c.Recorded = time.Now().UTC().Truncate(time.Second)
 	return s.write(c)
+}
+
+// freeFileKey is the key a new recording is saved under: its match key, unless a file of that
+// name already holds another request. That happens when a field is taken off the ignore list:
+// a recording made while the field was ignored keeps its old key and file, and a request
+// without the field now has that same key. The new recording then gets a key of its own rather
+// than overwriting the old one.
+func (s *Store) freeFileKey(req Request, key string) string {
+	for {
+		if _, taken := s.files[filepath.Join(s.Dir, FileName(req, key))]; !taken {
+			return key
+		}
+		sum := sha256.Sum256([]byte(key))
+		key = hex.EncodeToString(sum[:])[:16]
+	}
 }
 
 func (s *Store) write(c *Cassette) error {

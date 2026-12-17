@@ -18,6 +18,8 @@ All notable changes to Reverb are listed here. The format follows
 
 - A miss caused by a field set to `null` where the recording has none (or the other way
   round) now names that field, instead of blaming a different query string.
+- Taking a field off the ignore list no longer lets a new recording overwrite an older one
+  that was saved while the field was ignored; the new recording gets a file of its own.
 
 ## [0.1.0] - 2026-12-16
 

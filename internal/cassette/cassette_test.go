@@ -442,3 +442,35 @@ func TestDifferencesSeeNullAgainstMissing(t *testing.T) {
 		}
 	}
 }
+
+// Regression: after a field was taken off the ignore list, a new request without that field
+// got the key an older recording was saved under, and recording it overwrote that file.
+func TestShorterIgnoreListDoesNotOverwriteRecordings(t *testing.T) {
+	dir := t.TempDir()
+	h := map[string]string{"Content-Type": ct}
+	withUser := Request{Method: "POST", Path: "/chat", Header: h, Body: NewBody([]byte(`{"q":"hi","user":"u"}`), ct)}
+	without := Request{Method: "POST", Path: "/chat", Header: h, Body: NewBody([]byte(`{"q":"hi"}`), ct)}
+
+	ignoring, _ := Open(dir, "user")
+	mustRecord(t, ignoring, keyOf(ignoring, withUser), withUser, Response{Status: 200})
+	plain, _ := Open(dir)
+	mustRecord(t, plain, keyOf(plain, without), without, Response{Status: 201})
+
+	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
+	if len(files) != 2 {
+		t.Fatalf("files: %v", files)
+	}
+	again, _ := Open(dir)
+	for req, status := range map[*Request]int{&withUser: 200, &without: 201} {
+		if r, ok := again.Next(keyOf(again, *req), true); !ok || r.Status != status {
+			t.Errorf("%s: replayed %v %d, want %d", req.Body.Bytes(), ok, r.Status, status)
+		}
+	}
+	keys := map[string]bool{}
+	for _, c := range again.All() {
+		keys[c.Key] = true
+	}
+	if len(keys) != 2 {
+		t.Fatalf("two recordings share a key, so prune cannot tell them apart: %v", keys)
+	}
+}
